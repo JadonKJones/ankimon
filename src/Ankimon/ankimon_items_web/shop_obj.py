@@ -1906,6 +1906,8 @@ class AnkimonItemsWeb(QDialog):
                 return "pokeball"
             if name in getattr(bag, "evolution_items", set()):
                 return "evolution"
+            if name in getattr(bag, "ev_items", set()):
+                return "ev"
         return "other"
 
     def _lookup_price(self, name):
