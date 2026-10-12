@@ -1,10 +1,13 @@
 """EV-training item effects: vitamins, wings, mochi, and effort candies.
 
 Stat keys match ``PokemonObject.ev`` ("hp"/"atk"/"def"/"spa"/"spd"/"spe").
-Wings and mochi share the same +1-per-use effect (mochi is the Kitakami-region
-reskin of wings in Scarlet/Violet). The candy tiers mirror Legends: Arceus'
-S/M/L effort candies (+2/+10/+999 — the last always hitting the per-stat cap),
-mapped onto this game's base/``-l``/``-xl`` item names.
+Vitamins grant +10 EV with no soft cap (unlike the mainline games' 100-EV
+vitamin ceiling — deliberately dropped here so a vitamin never "does
+nothing" short of the real 252/510 limits). Wings and mochi share the same
++1-per-use effect (mochi is the Kitakami-region reskin of wings in
+Scarlet/Violet). The candy tiers mirror Legends: Arceus' S/M/L effort
+candies (+2/+10/+999 — the last always hitting the per-stat cap), mapped
+onto this game's base/``-l``/``-xl`` item names.
 
 ``fresh-start-mochi`` resets EVs to 0 rather than training them, so it is
 deliberately not covered here.
@@ -45,10 +48,6 @@ for _prefix, _stat in _CANDY_STATS.items():
     CANDIES[f"{_prefix}-candy-xl"] = (_stat, 999)
 del _prefix, _stat
 
-# A vitamin cannot push its stat's EV past this, even where the normal
-# 252-per-stat cap would allow it — the classic "vitamins stop at 100" rule.
-VITAMIN_SOFT_CAP = 100
-
 # Standard mainline caps. A single item only ever trains ONE stat, unlike a
 # defeated enemy's multi-stat ev_yield (see utils.limit_ev_yield), so the
 # randomized overflow reduction that needs is unnecessary here — capping the
@@ -83,14 +82,13 @@ def apply_ev_item(current_ev: dict, item_name: str) -> tuple[dict, int]:
 
     Returns ``(new_ev, granted)``: a full ev dict with the trained stat
     updated, and how many EV points actually landed (0 if the item isn't an
-    EV item, or a vitamin whose stat is already at the soft cap).
+    EV item, or the stat is already at the 252/510 cap).
     """
     name = item_name.lower()
     new_ev = dict(current_ev)
 
     if name in VITAMINS:
         stat, amount = VITAMINS[name], 10
-        amount = min(amount, max(0, VITAMIN_SOFT_CAP - current_ev.get(stat, 0)))
     elif name in WINGS:
         stat, amount = WINGS[name], 1
     elif name in MOCHI:

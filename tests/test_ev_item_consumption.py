@@ -191,15 +191,24 @@ def test_no_main_pokemon_does_not_burn_an_item(item_window_mod):
     assert db.inventory["protein"] == 1
 
 
-def test_vitamin_stops_training_at_the_soft_cap(item_window_mod):
-    """A vitamin on a stat already at 100 EV is still spent, trains nothing."""
+def test_vitamin_has_no_soft_cap_and_keeps_training_past_100(item_window_mod):
+    """Unlike the mainline games, a vitamin here keeps working past 100 EV."""
     db = _FakeItemDB({"protein": 1})
     pokemon = _FakePokemon(ev={"hp": 0, "atk": 100, "def": 0, "spa": 0, "spd": 0, "spe": 0})
     win = _make_window(item_window_mod, db, pokemon)
 
     assert win._use_ev_item("protein") is True
-    assert pokemon.ev["atk"] == 100, "the soft cap must not be exceeded"
-    assert db.inventory.get("protein", 0) == 0, "the item is still spent on a maxed stat"
+    assert pokemon.ev["atk"] == 110, "vitamins must not stop at the mainline 100-EV soft cap"
+
+
+def test_vitamin_still_stops_at_the_252_hard_cap(item_window_mod):
+    db = _FakeItemDB({"protein": 1})
+    pokemon = _FakePokemon(ev={"hp": 0, "atk": 251, "def": 0, "spa": 0, "spd": 0, "spe": 0})
+    win = _make_window(item_window_mod, db, pokemon)
+
+    assert win._use_ev_item("protein") is True
+    assert pokemon.ev["atk"] == 252, "the item is still spent on a maxed stat"
+    assert db.inventory.get("protein", 0) == 0
 
 
 def test_wing_has_no_soft_cap_but_still_hits_252(item_window_mod):

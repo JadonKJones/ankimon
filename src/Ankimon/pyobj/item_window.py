@@ -874,10 +874,9 @@ class ItemWindow(QWidget):
         training for the same reason as Check_Heal_Item: paying first makes
         the effect impossible to get for free if anything below raises.
 
-        A vitamin at its 100-EV soft cap (or any item once the stat is at the
-        252 cap / the Pokemon is at the 510 total) still consumes the item —
-        matching the mainline games, where using one on a maxed stat wastes
-        it rather than refusing the click.
+        Any item still consumes once the stat is at the 252 cap or the
+        Pokemon is at the 510 total — matching the mainline games, where
+        using one on a maxed stat wastes it rather than refusing the click.
         """
         if self.main_pokemon is None:
             self.logger.log_and_showinfo("error", "No active Pokemon to train.")
