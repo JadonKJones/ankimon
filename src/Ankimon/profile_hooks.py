@@ -7,6 +7,7 @@ except ImportError:
 from aqt import gui_hooks, mw
 
 from .services import services
+from .background_ops import run_in_background
 from .singletons import settings_obj, logger
 from .utils import test_online_connectivity
 from .pyobj.ankimon_sync import setup_ankimon_sync_hooks
@@ -17,7 +18,7 @@ from .pyobj.save_transfer import (
 from .pyobj.tip_of_the_day import show_tip_of_the_day
 from .pyobj.pokemon_trade import check_and_award_monthly_pokemon
 from .pyobj.error_handler import show_warning_with_traceback
-from .functions.pokedex_functions import clear_pokedex_caches, warm_evolution_caches
+from .functions.pokedex_functions import clear_pokedex_caches
 from .functions.learnset_retrieval import clear_learnset_cache
 from .functions.encounter_functions import (
     clear_encounter_cache,
@@ -50,9 +51,9 @@ _PROFILE_LOADED_HANDLER_RECORD = "_profile_loaded_handler"
 
 
 def _on_profile_close():
-    """Clear all performance caches when the Anki session/profile ends."""
+    """Clear profile caches while retaining the bundled evolution table."""
     try:
-        clear_pokedex_caches()
+        clear_pokedex_caches(preserve_evolution=True)
         clear_learnset_cache()
         clear_encounter_cache()
         clear_auto_battle_override()
@@ -61,78 +62,101 @@ def _on_profile_close():
         logger.log("error", f"Error clearing caches on profile close: {e}")
 
 
-def _on_profile_did_open(online_connectivity):
+def _on_profile_did_open(online_connectivity, backup_manager=None):
     def handler():
+        profile_col = getattr(mw, "col", None)
+        generation = getattr(services, "_background_generation", 0)
+        if backup_manager is not None:
+            try:
+                backup_manager.refresh_profile_path()
+            except Exception as e:
+                logger.log(
+                    "error", f"Error refreshing backup path on profile open: {e}"
+                )
+
         # Pause media sync for any uncaptured original BEFORE the first dialog
         # below can pump the event loop. Stat calls only; the scan that can
         # release this guard is dispatched at the very end of this handler,
         # where nothing runs after it to deliver its callback re-entrantly.
         guard_media_saves_now(logger)
 
-        # Re-warm the static evolution table _on_profile_close just dropped.
-        # The boot warm (startup.run_startup_background_checks) runs once per
-        # Anki PROCESS, so a profile SWITCH leaves pokemon_evolution.csv
-        # unparsed with the review gate already open — the next level-up would
-        # then parse it inside on_review_card, the synchronous review-path I/O
-        # the boot warm exists to prevent. Cheap enough for the main thread
-        # (one ~500-row CSV) and guarded like everything else here: the warm is
-        # an optimization and runs first, so a raise would take the sync-hook
-        # registration and the tip of the day down with it.
+        # Establish the first-run baseline before Anki starts automatic sync.
+        # A paused mobile replay must not block this GUI hook; if it owns the
+        # lock, capture the collection boundary and finish initialization before
+        # the deferred sync detector queues anything.
+        mobile_initialized = False
+        deferred_mobile_initialization = False
+        initial_watermark = None
+        mobile_db = services.db
+        mobile_col = services.col if services.col is not None else profile_col
+
+        def initialize_mobile_reviews(*, detect_existing=False):
+            nonlocal mobile_initialized
+            if mobile_initialized:
+                return True
+            current_col = (
+                services.col if services.col is not None else getattr(mw, "col", None)
+            )
+            if (
+                services.db is not mobile_db
+                or current_col is not mobile_col
+                or generation != getattr(services, "_background_generation", 0)
+            ):
+                return False
+            from .functions.mobile_sync import mobile_sync_guard
+
+            with mobile_sync_guard():
+                try:
+                    db, col = mobile_db, mobile_col
+                    if db is not None and col is not None:
+                        from .menu_buttons import update_mobile_badge
+                        from .save_import import rebase_after_import
+
+                        rebase_after_import(
+                            db, col, collection_watermark=initial_watermark
+                        )
+                        if db.get_mobile_watermark() == 0:
+                            baseline = initial_watermark
+                            if baseline is None:
+                                baseline = (
+                                    col.db.scalar("SELECT MAX(id) FROM revlog") or 0
+                                )
+                            db.set_mobile_watermark(baseline)
+                        mobile_initialized = True
+
+                        if detect_existing and settings_obj.get("mobile.enabled", True):
+                            from .functions.mobile_sync import (
+                                process_mobile_reviews_after_sync,
+                            )
+
+                            process_mobile_reviews_after_sync(
+                                col=col,
+                                ankimon_db=db,
+                                settings_obj=settings_obj,
+                                logger=logger,
+                            )
+                        update_mobile_badge(db.get_pending_mobile_count())
+                    return True
+                except Exception as e:
+                    logger.log("error", f"Failed to initialize mobile watermark: {e}")
+                    return False
+
         try:
-            warm_evolution_caches()
+            from .functions.mobile_sync import MobileSyncBusy, clear_desktop_session
+
+            # Clear the old session now, before a lock retry can yield to new
+            # desktop answers. The deferred initializer must preserve those IDs.
+            clear_desktop_session()
+            try:
+                initialize_mobile_reviews(detect_existing=True)
+            except MobileSyncBusy:
+                if mobile_col is not None:
+                    initial_watermark = (
+                        mobile_col.db.scalar("SELECT MAX(id) FROM revlog") or 0
+                    )
+                deferred_mobile_initialization = True
         except Exception as e:
-            logger.log("error", f"Error warming evolution caches on profile open: {e}")
-
-        # Mobile-review sync bootstrap (F20 deferred half): initialise the revlog
-        # watermark on first run, clear the desktop session set for a fresh
-        # inter-sync interval, run a startup detection pass to catch reviews pulled
-        # in by the startup sync, and restore the pending-count badge. Guarded so a
-        # missing DB / collection is a benign no-op.
-        try:
-            db = services.db
-            col = services.col if services.col is not None else mw.col
-            if db is not None and col is not None:
-                from .functions.mobile_sync import clear_desktop_session
-                from .menu_buttons import update_mobile_badge
-                from .save_import import rebase_after_import
-
-                # Addon construction precedes opening the Anki collection.
-                # Rebase an installed import now, including shutdown-sync reviews,
-                # before any old reviews can be queued as mobile battles.
-                rebase_after_import(db, col)
-
-                watermark = db.get_mobile_watermark()
-                if watermark == 0:
-                    # First-ever run — set watermark to NOW so no retroactive battles
-                    initial_watermark = col.db.scalar("SELECT MAX(id) FROM revlog") or 0
-                    db.set_mobile_watermark(initial_watermark or 0)
-                # Always clear session set on profile open (fresh inter-sync interval)
-                clear_desktop_session()
-
-                # Run detection immediately to catch reviews pulled in by startup sync
-                if settings_obj.get("mobile.enabled", True):
-                    try:
-                        from .functions.mobile_sync import (
-                            process_mobile_reviews_after_sync,
-                        )
-
-                        process_mobile_reviews_after_sync(
-                            col=col,
-                            ankimon_db=db,
-                            settings_obj=settings_obj,
-                            logger=logger,
-                        )
-                    except Exception as sync_err:
-                        logger.log(
-                            "error",
-                            f"Failed to run startup mobile reviews sync: {sync_err}",
-                        )
-
-                # Restore badge — show pending count from previous session
-                pending = db.get_pending_mobile_count()
-                update_mobile_badge(pending)
-        except Exception as e:
-            logger.log("error", f"Failed to initialize mobile watermark: {e}")
+            logger.log("error", f"Could not initialize mobile detection: {e}")
 
         # Delivery goes through QtPresenter.warn -> showWarning in production, so
         # it can raise. Report each list in its own guarded block and clear it
@@ -149,24 +173,27 @@ def _on_profile_did_open(online_connectivity):
                     "Ankimon could not install the pending imports listed below, "
                     "so those saves were not replaced. They will retry on a full "
                     "restart, or use Ankimon → Game → Cancel Pending Save Import, "
-                    "which covers both save modes.\n\n" +
-                    "\n".join(failures)
+                    "which covers both save modes.\n\n" + "\n".join(failures)
                 )
                 services._save_import_errors = []
             except Exception as e:
-                logger.log("error", f"Failed to report pending save import failures: {e}")
+                logger.log(
+                    "error", f"Failed to report pending save import failures: {e}"
+                )
         warnings = getattr(services, "_save_import_warnings", [])
         if warnings:
             try:
                 services.ui.warn(
                     "Ankimon installed the imported saves listed below, and they are active. "
                     "A final disk sync or cleanup step failed. Any remaining pending "
-                    "work will retry on a full restart without applying the import again.\n\n" +
-                    "\n".join(warnings)
+                    "work will retry on a full restart without applying the import again.\n\n"
+                    + "\n".join(warnings)
                 )
                 services._save_import_warnings = []
             except Exception as e:
-                logger.log("error", f"Failed to report save import finalization warnings: {e}")
+                logger.log(
+                    "error", f"Failed to report save import finalization warnings: {e}"
+                )
 
         # Register the AnkiWeb sync hooks SYNCHRONOUSLY here — not in the
         # backgrounded connectivity callback below. Anki fires profile_did_open
@@ -178,7 +205,15 @@ def _on_profile_did_open(online_connectivity):
         # detection must not depend on the legacy misc.ankiweb_sync file-sync
         # toggle — the hook self-gates internally.
         try:
-            setup_ankimon_sync_hooks(settings_obj, logger)
+            sync_handler = setup_ankimon_sync_hooks(
+                settings_obj,
+                logger,
+                before_detection=initialize_mobile_reviews,
+            )
+            if deferred_mobile_initialization:
+                # Use the normal detector after the deferred initialization so
+                # newly synced reviews still receive auto-resolution/notifications.
+                sync_handler()
         except Exception as e:
             logger.log("error", f"Failed to register Ankimon sync hooks: {e}")
 
@@ -210,9 +245,16 @@ def _on_profile_did_open(online_connectivity):
             return online_connectivity
 
         def on_done(future) -> None:
-            is_online = future.result()
-            # We want to use the result of the background check
+            if (
+                profile_col is None
+                or mw.col is not profile_col
+                or generation != getattr(services, "_background_generation", 0)
+            ):
+                return
+            # Future failures must stay in this callback, after profile identity
+            # validation, so background connectivity cannot interrupt Anki.
             try:
+                is_online = future.result()
                 if is_online:
                     check_and_award_monthly_pokemon(logger)
                 else:
@@ -229,7 +271,7 @@ def _on_profile_did_open(online_connectivity):
         # armed at the top: a task manager that refuses this dispatch must not
         # end the handler before it runs.
         try:
-            mw.taskman.run_in_background(check_connectivity_bg, on_done)
+            run_in_background(check_connectivity_bg, on_done, taskman=mw.taskman)
         except Exception as e:
             logger.log("error", f"Could not schedule connectivity check: {e}")
 
@@ -283,8 +325,19 @@ def register_profile_hooks(
     # previously-recorded one before appending, so a reload swaps each handler
     # in place instead of stacking a duplicate. gui_hooks' remove() / remHook()
     # both tolerate an already-absent callback.
-    did_open_handler = _on_profile_did_open(online_connectivity)
-    backup_handler = backup_manager.on_anki_close
+    did_open_handler = _on_profile_did_open(online_connectivity, backup_manager)
+
+    def on_profile_did_open():
+        try:
+            backup_manager.refresh_profile_path()
+            backup_manager.schedule_profile_backup_tasks()
+        except Exception as e:
+            logger.log("error", f"Error updating backup profile path: {e}")
+        did_open_handler()
+
+    def backup_handler():
+        backup_manager.invalidate_context()
+        backup_manager.on_anki_close()
 
     previous_loaded_handler = getattr(services, _PROFILE_LOADED_HANDLER_RECORD, None)
     if previous_loaded_handler is not None and remHook is not None:
@@ -295,8 +348,8 @@ def register_profile_hooks(
     previous_did_open_handler = getattr(services, _DID_OPEN_HANDLER_RECORD, None)
     if previous_did_open_handler is not None:
         gui_hooks.profile_did_open.remove(previous_did_open_handler)
-    gui_hooks.profile_did_open.append(did_open_handler)
-    setattr(services, _DID_OPEN_HANDLER_RECORD, did_open_handler)
+    gui_hooks.profile_did_open.append(on_profile_did_open)
+    setattr(services, _DID_OPEN_HANDLER_RECORD, on_profile_did_open)
 
     previous_backup_handler = getattr(services, _WILL_CLOSE_BACKUP_RECORD, None)
     if previous_backup_handler is not None:

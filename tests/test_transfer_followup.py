@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("save_transfer_host")
+
 from test_save_transfer import _make_save, _Logger, st, _protected
 from test_save_transfer_safety import transfer
 
@@ -361,7 +363,7 @@ def test_an_armed_import_is_never_reported_as_aborted_when_qt_fails(
     from Ankimon import save_import as importer
 
     error = (
-        importer.ImportStagedError("injected durability failure")
+        importer.ImportStagedError("injected durability failure", token="injected-token")
         if outcome == "staged"
         else importer.ImportAlreadyPendingError("an import is already staged")
     )

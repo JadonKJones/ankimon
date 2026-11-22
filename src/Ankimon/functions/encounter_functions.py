@@ -56,6 +56,7 @@ from ..utils import (
 )
 from ..business import calc_experience, calculate_cp_from_dict
 from ..const import gen_ids
+from .hp_recovery import keep_rest_clock
 from . import encounter_data
 
 if TYPE_CHECKING:
@@ -82,6 +83,9 @@ settings_obj = None
 translator = None
 ankimon_db = None
 pokemon_pc = None
+RARE_ENCOUNTER_TIERS = frozenset(
+    {"Starter", "Ultra", "Gmax", "Legendary", "Mega", "Mythical"}
+)
 
 
 def _disp_name(pokemon) -> str:
@@ -655,7 +659,7 @@ def clear_encounter_cache():
 
 
 def _player_owns_base_form(actual_id: int, collected_ids: set) -> bool:
-    """Return True if the player owns the base species of this Mega/Gmax form."""
+    """Return whether the caught-history snapshot includes this form's base."""
     name = search_pokedex_by_id(actual_id)
     if not name or name == "Pokémon not found":
         return True  # can't determine — allow through
@@ -666,7 +670,7 @@ def _player_owns_base_form(actual_id: int, collected_ids: set) -> bool:
 
 
 def _meets_prerequisites(pokemon_id: int, collected_ids: set) -> bool:
-    """Return True if all prerequisite Pokémon for this ID are collected.
+    """Check prerequisites against the caller's caught-history snapshot.
 
     Prerequisite chains are defined in encounter_data.PREREQUISITES.
     Handles forms by checking the species_id prerequisites.
@@ -718,6 +722,14 @@ def get_tier(total_reviews, trainer_level=1, event_modifier=None, *, main_level=
 
 
 def check_min_generate_level(name):
+    """Return the wild encounter minimum from evolution and rarity limits.
+
+    Non-level evolutions deliberately require wild level 100. This encounter
+    balance rule preserves the value of evolving with items, friendship,
+    trades, or moves; it is independent of the player's evolution requirements.
+    Do not inherit a lower minimum from a pre-evolution. Any species/form
+    exception is a separate balance change.
+    """
     evoType = search_pokedex(name.lower(), "evoType")
     evoLevel = search_pokedex(name.lower(), "evoLevel")
     if evoLevel:
@@ -925,16 +937,15 @@ def generate_random_pokemon(
         ValueError: If no valid Pokémon can be generated (highly unlikely under normal conditions).
     """
     lvl_variation = 3
-    lvl_range = (
-        max(1, main_pokemon_level - lvl_variation),
-        max(1, main_pokemon_level + lvl_variation),
-    )
-    wild_pokemon_lvl = random.randint(*lvl_range)
-    wild_pokemon_lvl = max(
-        1, wild_pokemon_lvl
-    )  # Ensures that the wild pokemon's level is at least 1
-    if main_pokemon_level == 100:
-        wild_pokemon_lvl = 100
+    remove_cap = settings_obj.get("misc.remove_level_cap", False)
+    min_level = max(1, main_pokemon_level - lvl_variation)
+    max_level = max(1, main_pokemon_level + lvl_variation)
+    wild_pokemon_lvl = random.randint(min_level, max_level)
+    if not remove_cap:
+        if main_pokemon_level >= 100:
+            wild_pokemon_lvl = 100
+        else:
+            wild_pokemon_lvl = min(100, wild_pokemon_lvl)
 
     collected_ids = kwargs.get("collected_ids", None)
     if collected_ids is None and args:
@@ -1229,6 +1240,7 @@ def new_pokemon(
 
         _state.new_state = None
         _state.mutator_full_reset = 1
+        _state.swap_turn_pending = False
     except Exception as e:
         print(f"[Ankimon] Error resetting battle state in new_pokemon: {e}")
 
@@ -1356,9 +1368,13 @@ def new_pokemon(
     if update_hud and reviewer_obj is not None:
         reviewer_obj.refresh_hud()
 
+    # Encounter tiers are names, not numeric ranks.
     # Show a popup message for rare/shiny Pokemon if the setting is enabled
-    if not _in_bulk_resolve() and settings_obj.get("gui.pop_up_dialog_message_on_encounter") is True:
-        if pokemon.shiny or pokemon.tier >= 4:
+    if (
+        not _in_bulk_resolve()
+        and settings_obj.get("gui.pop_up_dialog_message_on_encounter") is True
+    ):
+        if pokemon.shiny or pokemon.tier in RARE_ENCOUNTER_TIERS:
             if pokemon.shiny:
                 msg = f"A Shiny wild {get_pretty_name_for_name(pokemon.name)} appeared!"
             else:
@@ -1481,6 +1497,10 @@ def save_main_pokemon_progress(
         )
         main_pokemon.level += 1
         main_pokemon.update_stats()
+        # Levelling up fully heals the Pokemon to its new max HP.
+        main_pokemon.hp = main_pokemon.current_hp = main_pokemon.max_hp
+        if getattr(main_pokemon, "battle_status", None) == "fainted":
+            main_pokemon.battle_status = "fighting"
         events.emit("levelup", pokemon=main_pokemon.name, level=main_pokemon.level)
         msg = ""
         msg += f"Your {main_pokemon.name} is now level {main_pokemon.level} !"
@@ -1688,8 +1708,15 @@ def save_main_pokemon_progress(
         # Include this defeat's EVs, even when no level was gained. Keep the
         # cached HP used by battles/HUD and the saved stats in sync.
         main_pokemon.update_stats()
+        if levels_gained > 0:
+            # Re-apply the level-up full heal: this defeat's HP EVs can raise
+            # max HP after the heal inside the level-up loop.
+            main_pokemon.hp = main_pokemon.current_hp = main_pokemon.max_hp
         mainpkmndata["stats"] = main_pokemon.stats
         mainpkmndata["current_hp"] = int(main_pokemon.hp)
+        mainpkmndata.pop("hp", None)
+        # This save can be the first to record a wound from the final round.
+        keep_rest_clock(mainpkmndata, getattr(main_pokemon, "max_hp", None))
         # Friendship is uncapped — it keeps climbing past MAX_FRIENDSHIP (400) so
         # players can flex a super-bonded Pokémon. The progress bar still fills at
         # MAX_FRIENDSHIP; the raw number above it is what keeps growing.
@@ -1755,7 +1782,9 @@ def save_main_pokemon_progress(
                         translator.translate(
                             "pokemon_about_to_evolve_friendship",
                             main_pokemon_name=_disp_name(main_pokemon),
-                            evo_pokemon_name=_evo_display_name(friendship_evo_id, friendship_evo_name),
+                            evo_pokemon_name=_evo_display_name(
+                                friendship_evo_id, friendship_evo_name
+                            ),
                         ),
                     )
         mainpkmndata["pokemon_defeated"] = main_pokemon.pokemon_defeated
@@ -1766,6 +1795,22 @@ def save_main_pokemon_progress(
 
         # Save to database (replaces JSON file I/O for performance)
         ankimon_db.save_main_pokemon(mainpkmndata)
+
+    if levels_gained > 0:
+        # Callers outside the defeat path (mobile Resolve All) keep the current
+        # encounter, so push the level-up stats and heal into its cached engine
+        # state; otherwise the next turn writes the pre-level-up HP back.
+        try:
+            from ..battle_loop import _state
+            from .ankimon_hooks_to_poke_engine import (
+                sync_active_pokemon_hp,
+                sync_active_pokemon_stats,
+            )
+
+            sync_active_pokemon_stats(_state.new_state, main_pokemon)
+            sync_active_pokemon_hp(_state.new_state, main_pokemon)
+        except Exception as error:
+            logger.log("warning", f"Could not refresh levelled-up battle HP: {error}")
 
     return main_pokemon.level
 
@@ -1802,6 +1847,18 @@ def kill_pokemon(
     achievements: dict,
     trainer_card: Union[TrainerCard, None] = None,
 ):
+    origin_db = services.db
+    origin_identity = origin_db.identity_token()
+    origin_main_id = main_pokemon.individual_id
+
+    def same_battle_context():
+        return (
+            services.db is origin_db
+            and origin_db.identity_token() == origin_identity
+            and main_pokemon.individual_id == origin_main_id
+            and getattr(services.main_pokemon, "individual_id", None) == origin_main_id
+        )
+
     events.emit(
         "defeat",
         pokemon=enemy_pokemon.name,
@@ -1813,6 +1870,8 @@ def kill_pokemon(
         trainer_card.gain_xp(
             enemy_pokemon.tier, settings_obj.get("controls.allow_to_choose_moves")
         )
+        if not same_battle_context():
+            return
 
     # Calculate experience based on whether moves are chosen manually
     exp = calc_experience(enemy_pokemon.base_experience, enemy_pokemon.level)
@@ -1849,6 +1908,13 @@ def kill_pokemon(
                 exp = int(exp * 0.5)
             # ORAS mode doesn't reduce the active Pokémon at all, so on
             # failure it just keeps its full, already-calculated `exp`.
+
+    # XP Share can run a nested modal loop. An account/profile switch can
+    # replace the database and mutate the shared main object during that loop.
+    # Never continue the old battle against the newly loaded save, including
+    # when the prompt raised instead of returning normally.
+    if not same_battle_context():
+        return
 
     msg = ""
 
@@ -1925,7 +1991,6 @@ def save_caught_pokemon(
             "special_form": None,
             "is_favorite": False,
             "held_item": None,
-            "hp": _max_hp,
             "current_hp": _max_hp,
         }
     )
@@ -2156,9 +2221,10 @@ def handle_enemy_faint(
     replaced_encounter = True
     if auto_battle_setting == 3:  # Catch if uncollected
         enemy_id = enemy_pokemon.id
-        # Check cache instead of file
+        # Evolution, trades and imports can add history without updating the
+        # battle cache, so refresh once for this completed encounter.
         if (
-            enemy_id not in collected_pokemon_ids
+            enemy_id not in load_collected_pokemon_ids()
             or enemy_pokemon.shiny
             or should_catch_always
         ):
@@ -2259,7 +2325,7 @@ def handle_main_pokemon_faint(
     msg = translator.translate(
         "own_pokemon_fainted",
         main_pokemon_name=get_pretty_name_for_name(main_pokemon.name),
-        enemy_pokemon_name=get_pretty_name_for_name(enemy_pokemon.name)
+        enemy_pokemon_name=get_pretty_name_for_name(enemy_pokemon.name),
     )
     tooltipWithColour(msg, "#E12939")
     events.emit("faint", who="main", pokemon=main_pokemon.name)
@@ -2282,7 +2348,6 @@ def handle_main_pokemon_faint(
     )
     if stored:
         healed = int(main_pokemon.max_hp)
-        stored["hp"] = healed
         stored["current_hp"] = healed
         main_row = db.get_main_pokemon()
         same_main = (

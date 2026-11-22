@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import requests
@@ -354,19 +356,6 @@ USELESS_ITEMS = {
     "old-gateau",
     "heal-powder",
     "paralyze-heal",
-    # Non-battle stat=ups or contests
-    "calcium",
-    "carbos",
-    "clever-wing",
-    "genius-wing",
-    "health-wing",
-    "hp-up",
-    "iron",
-    "muscle-wing",
-    "protein",
-    "resist-wing",
-    "swift-wing",
-    "zinc",
     # Rare candy and PP / elixirs
     "rare-candy",
     "pp-max",
@@ -380,11 +369,29 @@ USELESS_ITEMS = {
 }
 
 
-_random_item_cache = None
+# Keep the bundled item names available to the daily shop when downloaded
+# sprites are missing. Review rewards use the same registry when downloaded
+# item sprites are absent.
+_BUNDLED_ITEM_SPRITES = {
+    "linking-cord": addon_dir / "addon_sprites" / "items" / "linking-cord.png",
+}
+for _prefix in ("health", "muscle", "resist", "genius", "clever", "swift"):
+    _BUNDLED_ITEM_SPRITES[f"{_prefix}-mochi"] = (
+        addon_dir / "addon_sprites" / "items" / f"{_prefix}-mochi.png"
+    )
+for _prefix in ("health", "mighty", "tough", "smart", "courage", "quick"):
+    for _suffix in ("", "-l", "-xl"):
+        _BUNDLED_ITEM_SPRITES[f"{_prefix}-candy{_suffix}"] = (
+            addon_dir / "addon_sprites" / "items" / f"{_prefix}-candy{_suffix}.png"
+        )
+del _prefix, _suffix
+
+
+_random_item_cache: Optional[list[str]] = None
 
 
 def clear_utils_caches():
-    """Clear performance caches in utils.py when profile closes."""
+    """Clear utils.py performance caches when a profile closes or assets change."""
     global _random_item_cache
     _random_item_cache = None
 
@@ -392,46 +399,40 @@ def clear_utils_caches():
 def random_item() -> Optional[str]:
     """Grant and return a random item with an available sprite.
 
-    A fresh/partial asset installation may have no item sprite directory, or all
-    present files may be filtered out. In that case there is no renderable reward,
-    so return ``None`` instead of raising from ``os.listdir``/``random.choice``.
+    The downloaded item directory is scanned once and cached. When downloaded
+    item sprites are absent, rewards are limited to available bundled items.
     """
     global _random_item_cache
     if _random_item_cache is None:
         item_names: list[str] = []
+        seen_names = set()
+
+        def add_item(name):
+            if name in seen_names:
+                return
+            seen_names.add(name)
+
+            if name in USELESS_ITEMS:
+                return
+            if name.endswith(
+                ("-ball", "-repel", "-incense", "-fang", "dust", "-piece", "-nugget")
+            ):
+                return
+
+            item_names.append(name)
 
         try:
             files = os.listdir(items_path)
         except OSError:
-            return None
-
-        # Iterate over each file in the directory
+            files = []
         for file in files:
-            # Check if the file is a .png file
-            if not file.endswith(".png"):
-                continue
+            if file.endswith(".png"):
+                add_item(file[:-4])
 
-            # File name without the .png extension to the list
-            name = file[:-4]
+        for name, sprite_path in _BUNDLED_ITEM_SPRITES.items():
+            if sprite_path.is_file():
+                add_item(name)
 
-            if name in USELESS_ITEMS:
-                continue
-            if name.endswith("-ball"):
-                continue
-            if name.endswith("-repel"):
-                continue
-            if name.endswith("-incense"):
-                continue
-            if name.endswith("-fang"):
-                continue
-            if name.endswith("dust"):
-                continue
-            if name.endswith("-piece"):
-                continue
-            if name.endswith("-nugget"):
-                continue
-
-            item_names.append(name)
         _random_item_cache = item_names
     else:
         item_names = _random_item_cache
@@ -445,17 +446,38 @@ def random_item() -> Optional[str]:
     return item_name
 
 
-# Supply missing icons for older downloaded packs.
-_BUNDLED_ITEM_SPRITES = {
-    "linking-cord": addon_dir / "addon_sprites" / "items" / "linking-cord.png",
+# These filenames in the downloaded pack predate the lowercase item identifiers.
+_ITEM_SPRITE_FILENAMES = {
+    "black-augurite": "Black-Augurite.png",
+    "peat-block": "Peat-Block.png",
 }
 
 
 def get_item_sprite_path(item_name):
-    """Resolve an item icon, falling back to a bundled addition when needed."""
+    """Resolve display names and identifiers to downloaded or bundled icons."""
+    raw_name = str(item_name)
+    identifier = normalize_item_identifier(item_name)
+    # NFKD also folds fullwidth path punctuation. Check both forms before any
+    # file lookup; item sprites are always single filenames within items_path.
+    if any(char in raw_name or char in identifier for char in ("/", "\\", ":", "\0")):
+        return items_path / "unknown-item.png"
+
     downloaded = items_path / f"{item_name}.png"
-    bundled = _BUNDLED_ITEM_SPRITES.get(item_name)
-    if bundled is not None and not downloaded.is_file():
+    if downloaded.is_file():
+        return downloaded
+
+    normalized = items_path / f"{identifier}.png"
+    if normalized != downloaded and normalized.is_file():
+        return normalized
+
+    filename = _ITEM_SPRITE_FILENAMES.get(identifier)
+    if filename is not None:
+        legacy = items_path / filename
+        if legacy.is_file():
+            return legacy
+
+    bundled = _BUNDLED_ITEM_SPRITES.get(identifier)
+    if bundled is not None and bundled.is_file():
         return bundled
     return downloaded
 
@@ -899,8 +921,10 @@ def play_sound(enemy_pokemon_id: int, settings_obj: Settings):
 
 
 def load_collected_pokemon_ids() -> set:
-    """Loads all captured pokemon IDs from the database."""
-    return services.db.get_all_pokemon_ids()
+    """Loads all captured pokemon IDs from the pokedex history."""
+    if services.db:
+        return services.db.get_caught_ids()
+    return set()
 
 
 def limit_ev_yield(

@@ -7,8 +7,34 @@ import json
 import time
 from datetime import datetime
 import threading
+from contextlib import contextmanager
 
 _mobile_sync_lock = threading.Lock()
+
+
+class MobileSyncBusy(RuntimeError):
+    """The GUI must yield so an existing mobile operation can finish."""
+
+
+@contextmanager
+def mobile_sync_guard():
+    """Serialize mobile work without making the GUI wait for a worker.
+
+    Bulk replay can pause until the user resumes it. Waiting for its lock on
+    the GUI thread prevents that resume event from ever being delivered.
+    Workers may wait normally; GUI callers must retry or display a busy result.
+    """
+    on_gui_thread = threading.current_thread() is threading.main_thread()
+    if not _mobile_sync_lock.acquire(blocking=not on_gui_thread):
+        raise MobileSyncBusy(
+            "Mobile battles are already running. Resume or stop the current "
+            "replay, then try again."
+        )
+    try:
+        yield
+    finally:
+        _mobile_sync_lock.release()
+
 
 _desktop_session_revlog_ids: set[int] = set()
 _desktop_session_card_ids: set[int] = set()
@@ -867,12 +893,12 @@ def run_mobile_battles(
     main_pokemon=None,
     companion_override_id=None,
     logger=None,
-    day_cutoff=0,
+    day_cutoff=None,
     limit=None,
     mode="all",
     progress_callback=None,
 ) -> dict:
-    with _mobile_sync_lock:
+    with mobile_sync_guard():
         return _run_mobile_battles_impl(
             reviews=reviews,
             commit=commit,
@@ -901,7 +927,7 @@ def _run_mobile_battles_impl(
     main_pokemon=None,
     companion_override_id=None,
     logger=None,
-    day_cutoff=0,
+    day_cutoff=None,
     limit=None,
     mode="all",
     progress_callback=None,
@@ -914,8 +940,13 @@ def _run_mobile_battles_impl(
     """
     from aqt import mw
 
-    if day_cutoff == 0:
-        day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+    if day_cutoff is None:
+        # Collection-free workers must never fall back to Anki's scheduler.
+        # Capture it on the GUI before dispatch; zero is a valid captured value.
+        if threading.current_thread() is threading.main_thread():
+            day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+        else:
+            day_cutoff = 0
 
     # Load all reviews from DB to construct a stable sequence for deterministic seeding
     all_reviews = []
@@ -1249,6 +1280,14 @@ def _run_mobile_battles_impl(
 
         from .sprite_functions import get_relative_sprite_path
 
+        # Mobile replays obey the master GIF setting, not the AnkiDex
+        # per-screen mode that AnkiDex stores passively on every exit.
+        sprite_format = (
+            "gif"
+            if not settings_obj or settings_obj.get("gui.gif_in_collection", True)
+            else "png"
+        )
+
         last_result_data = {
             "done": False,
             "enemy_name": current_enemy_pokemon.display_name,
@@ -1261,7 +1300,7 @@ def _run_mobile_battles_impl(
                 current_enemy_pokemon.shiny,
                 getattr(current_enemy_pokemon, "gender", "N") or "N",
                 current_enemy_pokemon.name,
-                "gif",
+                sprite_format,
             ),
             "ease": first_review.get("ease", 3),
             "companion_name": main_pokemon_clone.display_name
@@ -1273,7 +1312,7 @@ def _run_mobile_battles_impl(
                 main_pokemon_clone.shiny,
                 (getattr(main_pokemon_clone, "gender", "N") or "N"),
                 main_pokemon_clone.name,
-                "gif",
+                sprite_format,
             )
             if main_pokemon_clone
             else "",
@@ -2142,7 +2181,11 @@ def _run_mobile_battles_impl(
                 _attribute_xp_and_evs_to_companion(
                     str(target_id), pending_amount,
                     {"hp": 0, "atk": 0, "def": 0, "spa": 0, "spd": 0, "spe": 0},
-                    settings_obj, battles_fought=0, db=db, logger=logger
+                    settings_obj,
+                    battles_fought=0,
+                    db=db,
+                    logger=logger,
+                    xp_share=True,
                 )
 
         total_trainer_xp = 0
@@ -2348,6 +2391,7 @@ def estimate_pending_battles(
     trainer_card,
     ankimon_tracker_obj,
     ankimon_db=None,
+    day_cutoff=None,
 ) -> dict:
     return run_mobile_battles(
         reviews=pending_reviews,
@@ -2357,6 +2401,7 @@ def estimate_pending_battles(
         tracker=ankimon_tracker_obj,
         trainer_card=trainer_card,
         main_pokemon=main_pokemon,
+        day_cutoff=day_cutoff,
     )
 
 
@@ -2371,7 +2416,7 @@ def resolve_all(
     trainer_card,
     main_pokemon,
     logger=None,
-    day_cutoff=0,
+    day_cutoff=None,
     limit=None,
     progress_callback=None,
 ) -> dict:
@@ -2398,7 +2443,7 @@ def resolve_next(
     trainer_card,
     main_pokemon,
     logger=None,
-    day_cutoff=0,
+    day_cutoff=None,
 ) -> dict:
     return _resolve_internal(
         mode="next",
@@ -2505,14 +2550,15 @@ def commit_replay_outcome(
             # Set in_bulk_resolve to avoid tooltips/dialogs in background thread
             from .. import utils
 
-            orig_in_bulk = getattr(utils, "in_bulk_resolve", False)
-            utils.in_bulk_resolve = True
-
             # Serialize against run_mobile_battles (auto-resolve): both mutate the
             # pending_mobile_battles queue and companion rows, and this body runs
             # in a QueryOp background thread. Sharing _mobile_sync_lock guarantees
             # a concurrent auto-resolve can't double-resolve reviews or race writes.
             _mobile_sync_lock.acquire()
+            # Snapshot the flag only once we own the lock; another operation
+            # may still have it set while this worker waits.
+            orig_in_bulk = getattr(utils, "in_bulk_resolve", False)
+            utils.in_bulk_resolve = True
             try:
                 # 1. Catch logic
                 if choice == "catch":
@@ -2552,9 +2598,21 @@ def commit_replay_outcome(
                         for target_id, amount in share_targets.items():
                             if amount > 0:
                                 _attribute_xp_and_evs_to_companion(
-                                    str(target_id), amount,
-                                    {"hp": 0, "atk": 0, "def": 0, "spa": 0, "spd": 0, "spe": 0},
-                                    settings_obj, battles_fought=0, db=db, logger=logger
+                                    str(target_id),
+                                    amount,
+                                    {
+                                        "hp": 0,
+                                        "atk": 0,
+                                        "def": 0,
+                                        "spa": 0,
+                                        "spd": 0,
+                                        "spe": 0,
+                                    },
+                                    settings_obj,
+                                    battles_fought=0,
+                                    db=db,
+                                    logger=logger,
+                                    xp_share=True,
                                 )
 
                 # 3. Mark resolved in DB
@@ -2760,26 +2818,49 @@ def _resolve_internal(
     trainer_card=None,
     main_pokemon=None,
     logger=None,
-    day_cutoff=0,
+    day_cutoff=None,
     progress_callback=None,
 ) -> dict:
-    conn = db._get_connection()
+    # Take the mobile lock before leasing a connection/transaction. Otherwise
+    # a database switch can hold this lock while waiting for a transaction whose
+    # worker is itself waiting to enter the mobile operation.
+    with mobile_sync_guard():
+        conn = db._get_connection()
 
-    use_transaction = mode == "all"
-    if use_transaction:
-        conn._disable_commit = True
-        # Defer per-battle mirror-DB syncs: sync_resolutions_to_other_db commits on
-        # a separate connection, so firing it inside the outer transaction would
-        # leave the mirror DB resolved=1 even if this transaction later rolls back.
-        db.begin_deferred_mirror_sync()
-        from .. import utils
-
-        utils.in_bulk_resolve = True
-
-    try:
+        use_transaction = mode == "all"
         if use_transaction:
-            with conn:
-                result = run_mobile_battles(
+            conn._disable_commit = True
+            # Defer per-battle mirror-DB syncs: sync_resolutions_to_other_db commits on
+            # a separate connection, so firing it inside the outer transaction would
+            # leave the mirror DB resolved=1 even if this transaction later rolls back.
+            db.begin_deferred_mirror_sync()
+            from .. import utils
+
+            utils.in_bulk_resolve = True
+
+        try:
+            if use_transaction:
+                with conn:
+                    result = _run_mobile_battles_impl(
+                        reviews=None,
+                        commit=True,
+                        db=db,
+                        settings_obj=settings_obj,
+                        tracker=tracker,
+                        trainer_card=trainer_card,
+                        main_pokemon=main_pokemon,
+                        companion_override_id=companion_id,
+                        logger=logger,
+                        day_cutoff=day_cutoff,
+                        limit=limit,
+                        mode=mode,
+                        progress_callback=progress_callback,
+                    )
+                # Outer transaction committed successfully — now safe to propagate the
+                # resolutions to the mirror DB.
+                db.flush_deferred_mirror_sync()
+            else:
+                result = _run_mobile_battles_impl(
                     reviews=None,
                     commit=True,
                     db=db,
@@ -2794,40 +2875,21 @@ def _resolve_internal(
                     mode=mode,
                     progress_callback=progress_callback,
                 )
-            # Outer transaction committed successfully — now safe to propagate the
-            # resolutions to the mirror DB.
-            db.flush_deferred_mirror_sync()
-        else:
-            result = run_mobile_battles(
-                reviews=None,
-                commit=True,
-                db=db,
-                settings_obj=settings_obj,
-                tracker=tracker,
-                trainer_card=trainer_card,
-                main_pokemon=main_pokemon,
-                companion_override_id=companion_id,
-                logger=logger,
-                day_cutoff=day_cutoff,
-                limit=limit,
-                mode=mode,
-                progress_callback=progress_callback,
-            )
-        return result
-    finally:
-        if use_transaction:
-            conn._disable_commit = False
-            # Drop any mirror resolutions that were not flushed (transaction rolled
-            # back / raised). No-op after a successful flush above.
-            db.discard_deferred_mirror_sync()
-            # Reset the bulk-resolve flag. If this is dropped, in_bulk_resolve
-            # stays True for the rest of the session and silently suppresses
-            # level-up tooltips, evolution prompts and learn-move dialogs in
-            # normal desktop play (encounter_functions / pokedex_functions gate
-            # those on `not in_bulk_resolve`).
-            from .. import utils
+            return result
+        finally:
+            if use_transaction:
+                conn._disable_commit = False
+                # Drop any mirror resolutions that were not flushed (transaction rolled
+                # back / raised). No-op after a successful flush above.
+                db.discard_deferred_mirror_sync()
+                # Reset the bulk-resolve flag. If this is dropped, in_bulk_resolve
+                # stays True for the rest of the session and silently suppresses
+                # level-up tooltips, evolution prompts and learn-move dialogs in
+                # normal desktop play (encounter_functions / pokedex_functions gate
+                # those on `not in_bulk_resolve`).
+                from .. import utils
 
-            utils.in_bulk_resolve = False
+                utils.in_bulk_resolve = False
 
 
 # Move-replacement decisions that could not be put to the player when they
@@ -3197,33 +3259,190 @@ def _schedule_move_learn_flush(db=None, logger=None) -> None:
             )
 
 
-def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yield_gained: dict, settings_obj, battles_fought=1, db=None, logger=None) -> None:
-    """Apply mobile-battle XP/EVs to one companion, leveling/evolving it and
-    prompting for a move replacement when it outgrows its 4 known moves."""
-    if xp_gained <= 0 and not any(ev_yield_gained.values()) and battles_fought <= 0:
+def _attribute_xp_and_evs_to_companion(
+    companion_id: str,
+    xp_gained: int,
+    ev_yield_gained: dict,
+    settings_obj,
+    battles_fought=1,
+    db=None,
+    logger=None,
+    *,
+    xp_share=False,
+) -> None:
+    """Atomically reward the current recipient, then publish UI/live updates."""
+    if not companion_id or (
+        xp_gained <= 0 and not any(ev_yield_gained.values()) and battles_fought <= 0
+    ):
         return
+    from ..services import services
+    from .. import utils
+    from .drawing_utils import tooltipWithColour
 
     if db is None:
-        from ..services import services
-
         db = services.db
-    pkmndata = None
-    if companion_id:
-        try:
-            pkmndata = db.get_pokemon(companion_id)
-        except Exception:
-            pass
+    identity = db.identity_token()
+    main = services.main_pokemon
+    in_bulk = getattr(utils, "in_bulk_resolve", False)
+    active_logger = logger or services.logger
+    with db.pokemon_reward_transaction(
+        companion_id, expected_db_identity=identity
+    ) as pokemon:
+        if pokemon is None:
+            return
+        messages, learned, pending = _calculate_mobile_reward(
+            pokemon,
+            xp_gained,
+            ev_yield_gained,
+            settings_obj,
+            battles_fought,
+            xp_share=xp_share,
+        )
 
-    if not pkmndata:
-        return
+    def still_active():
+        return (
+            services.db is db
+            and db.identity_token() == identity
+            and main is not None
+            and services.main_pokemon is main
+            and getattr(main, "individual_id", None) == companion_id
+        )
 
+    def refresh_active(record):
+        nonlocal heal_pending
+        main.xp = record["xp"]
+        main.level = record["level"]
+        main.ev = record["ev"].copy()
+        main.friendship = record["friendship"]
+        main.pokemon_defeated = record["pokemon_defeated"]
+        if isinstance(record.get("attacks"), list):
+            main.attacks = list(record["attacks"])
+        main.invalidate_cp_cache()
+        if heal_pending and record.get("current_hp") is not None:
+            heal_pending = False
+            # The reward's level-up heal must reach the live Pokemon and any
+            # ongoing battle, or the next turn writes the old HP back.
+            main.update_stats(current_hp=record["current_hp"])
+            try:
+                from ..battle_loop import _state
+                from .ankimon_hooks_to_poke_engine import sync_active_pokemon_hp
+
+                sync_active_pokemon_hp(_state.new_state, main)
+            except Exception as error:
+                if active_logger:
+                    active_logger.log(
+                        "warning", f"Could not refresh levelled-up battle HP: {error}"
+                    )
+        else:
+            main.update_stats()
+
+    # Apply the level-up heal to the live Pokemon once; a later refresh after a
+    # move choice must not re-heal damage taken since.
+    heal_pending = any(kind == "level" for kind, _ in messages)
+    if still_active():
+        refresh_active(pokemon)
+    for kind, message in messages:
+        if kind != "level":
+            if active_logger:
+                active_logger.log(kind, message)
+        elif still_active() and not in_bulk:
+            try:
+                if active_logger:
+                    active_logger.game_log(f"Level Up: {message}")
+                tooltipWithColour(message, "#6A4DAC")
+                if (
+                    settings_obj
+                    and settings_obj.get("gui.pop_up_dialog_message_on_defeat") is True
+                    and active_logger
+                ):
+                    active_logger.log_and_showinfo("info", message)
+            except Exception:
+                # Notification failure must not make a durable reward look
+                # unprocessed to the replay caller.
+                pass
+    if still_active() and not in_bulk:
+        for move in learned:
+            try:
+                tooltipWithColour(
+                    f"{pokemon.get('name', '').capitalize()} learned {move}!", "#6A4DAC"
+                )
+            except Exception:
+                pass
+        if threading.current_thread() is not threading.main_thread() or (
+            getattr(services, "ui", None) is None
+        ):
+            # A QDialog cannot be opened off Qt's GUI thread (mobile sync runs
+            # this on a QueryOp worker). Park each choice durably and replay it
+            # on the GUI thread instead of dropping the learned move.
+            for move in pending:
+                _queue_move_learn_prompt(
+                    companion_id, pokemon.get("name", ""), move, db=db
+                )
+            _schedule_move_learn_flush(db=db, logger=active_logger)
+            return
+        for move in pending:
+            if not still_active():
+                return
+            attacks = pokemon.get("attacks", [])
+            if not isinstance(attacks, list):
+                return
+            try:
+                selected = services.ui.choose_attack_to_replace(attacks, move)
+            except Exception as error:
+                if active_logger:
+                    active_logger.log("error", f"Mobile move prompt failed: {error}")
+                return
+            if not still_active():
+                return
+            if selected not in attacks:
+                continue
+            chosen = list(attacks)
+            chosen[chosen.index(selected)] = move
+            try:
+                updated = db.update_pokemon_attacks(
+                    companion_id,
+                    pokemon,
+                    chosen,
+                    expected_db_identity=identity,
+                )
+            except Exception as error:
+                if active_logger:
+                    active_logger.log(
+                        "warning",
+                        f"Mobile reward saved, but move choice failed: {error}; use Remember Attacks.",
+                    )
+                return
+            if updated is None:
+                return
+            pokemon = updated
+            refresh_active(pokemon)
+
+
+def _calculate_mobile_reward(
+    pkmndata, xp_gained, ev_yield_gained, settings_obj, battles_fought, *, xp_share
+):
+    """Mutate a locked current record; return notifications and deferred choices.
+
+    No UI or live singleton mutations may happen until the database write succeeds.
+    """
+    from .. import utils
     from .pokemon_functions import (
         find_experience_for_level,
         get_levelup_move_for_pokemon,
     )
-    from .drawing_utils import tooltipWithColour
     from ..pyobj.pokemon_obj import PokemonObject
-    from .. import utils
+
+    raw_current_hp = pkmndata.get("current_hp")
+    if raw_current_hp is None:
+        raw_current_hp = pkmndata.get("hp")
+    saved_current_hp = None
+    if raw_current_hp is not None and not isinstance(raw_current_hp, bool):
+        try:
+            saved_current_hp = max(0, int(raw_current_hp))
+        except (TypeError, ValueError, OverflowError):
+            saved_current_hp = None
+
+    pkmndata.pop("hp", None)
 
     growth_rate = pkmndata.get("growth_rate", "medium-fast")
     level = int(pkmndata.get("level", 1))
@@ -3240,41 +3459,20 @@ def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yie
     else:
         level_cap = 100
 
-    from ..services import services
-
-    main_pokemon_singleton = services.main_pokemon
-    is_active = (
-        main_pokemon_singleton is not None
-        and getattr(main_pokemon_singleton, "individual_id", None) == companion_id
-    )
-    in_bulk = getattr(utils, "in_bulk_resolve", False)
-
-    color = "#6A4DAC"
+    messages, learned, pending = [], [], []
 
     levels_gained = 0
-    # Move-replacement decisions this call has to defer to the GUI thread.
-    # Held here and only published to the shared queue once this companion's
-    # row has been saved — see the enqueue site below for why.
-    deferred_move_learns = []
     # level-ups
     while int(find_experience_for_level(growth_rate, level, remove_cap)) < xp and (
         level_cap is None or level < level_cap
     ):
         if levels_gained >= 10:
-            if is_active and not in_bulk:
-                try:
-                    active_logger = logger or (
-                        services.logger
-                        if (services and getattr(services, "logger", None))
-                        else None
-                    )
-                    if active_logger:
-                        active_logger.log(
-                            "error",
-                            f"Mobile sync level-up loop exceeded safety cap of 10 for {pkmndata.get('name')}",
-                        )
-                except Exception:
-                    pass
+            messages.append(
+                (
+                    "error",
+                    f"Mobile sync level-up loop exceeded safety cap of 10 for {pkmndata.get('name')}",
+                )
+            )
             next_level_cost = int(
                 find_experience_for_level(growth_rate, level, remove_cap)
             )
@@ -3282,24 +3480,9 @@ def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yie
             break
         levels_gained += 1
         level += 1
-        if is_active and main_pokemon_singleton:
-            main_pokemon_singleton.level = level
-            main_pokemon_singleton.update_stats()
         msg = f"Your {pkmndata.get('name', 'Pokemon')} is now level {level} !"
 
-        if is_active and not in_bulk:
-            try:
-                if services.logger:
-                    services.logger.game_log(f"Level Up: {msg}")
-                tooltipWithColour(msg, color)
-                if (
-                    settings_obj
-                    and settings_obj.get("gui.pop_up_dialog_message_on_defeat") is True
-                ):
-                    if services.logger:
-                        services.logger.log_and_showinfo("info", f"{msg}")
-            except Exception:
-                pass
+        messages.append(("level", msg))
 
         xp = int(max(0, xp - int(experience_req)))
         experience_req = int(find_experience_for_level(growth_rate, level, remove_cap))
@@ -3318,53 +3501,9 @@ def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yie
             for new_attack in new_attacks:
                 if len(attacks) < 4 and new_attack not in attacks:
                     attacks.append(new_attack)
-                    if is_active and not in_bulk:
-                        msg_learn = f"{pkmndata.get('name', '').capitalize()} learned {new_attack}!"
-                        tooltipWithColour(msg_learn, color)
-                elif new_attack not in attacks:
-                    # This function is reachable from a QueryOp worker thread
-                    # (resolve_next's run_sim / commit_replay_outcome's
-                    # do_db_work both call it off the main thread in
-                    # production), and constructing or .exec()'ing a QDialog
-                    # off the GUI thread is undefined behavior in Qt. So the
-                    # prompt runs inline only when this call actually landed
-                    # on the main thread (the PYTEST_CURRENT_TEST synchronous
-                    # path, or any future main-thread caller); otherwise the
-                    # decision is parked and replayed on the GUI thread once
-                    # this companion's row has been written — never dropped.
-                    #
-                    # The prompt goes through the services.ui presenter port
-                    # (the same seam pokemon_details.py / gui_presenter.py
-                    # use) rather than constructing AttackDialog directly:
-                    # keeps this module aqt-free at import time and testable
-                    # against HeadlessPresenter, while production's QtPresenter
-                    # still shows the identical parent=mw dialog. Guarded on
-                    # services.ui being present so a sparse/partial services
-                    # object (an incomplete test double, a mid-reload state)
-                    # queues instead of raising here — an uncaught exception
-                    # would lose the whole XP/EV grant for the turn, not just
-                    # the move choice.
-                    if is_active and not in_bulk:
-                        if (
-                            threading.current_thread() is threading.main_thread()
-                            and getattr(services, "ui", None) is not None
-                        ):
-                            selected_attack = services.ui.choose_attack_to_replace(
-                                attacks, new_attack
-                            )
-                            if selected_attack in attacks:
-                                idx = attacks.index(selected_attack)
-                                attacks[idx] = new_attack
-                        else:
-                            # Parked LOCALLY, not on the global queue, until
-                            # this row is written further down. The queue is
-                            # process-wide and every flush drains all of it,
-                            # so publishing here would let an earlier
-                            # companion's already-scheduled run_on_main
-                            # callback pick this entry up, save the move
-                            # swap, and then have our own save_pokemon()
-                            # below overwrite it with this pre-swap snapshot.
-                            deferred_move_learns.append(new_attack)
+                    learned.append(new_attack)
+                elif new_attack not in attacks and new_attack not in pending:
+                    pending.append(new_attack)
             pkmndata["attacks"] = attacks
 
     pkmndata["level"] = level
@@ -3452,12 +3591,12 @@ def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yie
         if is_valid_base_stats(base_stats):
             pkmndata["base_stats"] = base_stats
         else:
-            from ..services import services
-
-            services.logger.log(
-                "warning",
-                f"Could not resolve base_stats for {pkmndata.get('name')!r} "
-                f"({pkmndata.get('individual_id')}); stats left unscaled.",
+            messages.append(
+                (
+                    "warning",
+                    f"Could not resolve base_stats for {pkmndata.get('name')!r} "
+                    f"({pkmndata.get('individual_id')}); stats left unscaled.",
+                )
             )
 
     if is_valid_base_stats(base_stats):
@@ -3473,45 +3612,33 @@ def _attribute_xp_and_evs_to_companion(companion_id: str, xp_gained: int, ev_yie
             for k, val in base_stats.items()
             if k in ("hp", "atk", "def", "spa", "spd", "spe")
         }
-        pkmndata["current_hp"] = pkmndata["stats"].get("hp", 15)
+        max_hp = int(pkmndata["stats"].get("hp", 15))
+        # Levelling up fully heals the Pokemon to its new max HP, as on desktop.
+        if saved_current_hp is None or levels_gained > 0:
+            pkmndata["current_hp"] = max_hp
+            if (
+                levels_gained > 0
+                and str(pkmndata.get("battle_status") or "").strip().lower()
+                == "fainted"
+            ):
+                pkmndata["battle_status"] = "fighting"
+        else:
+            pkmndata["current_hp"] = min(saved_current_hp, max_hp)
+    elif saved_current_hp is not None:
+        # Unscaled stats give no maximum to clamp against. Keep the HP the
+        # record arrived with, which the dropped legacy key may have held.
+        pkmndata["current_hp"] = saved_current_hp
 
     friendship = int(pkmndata.get("friendship", 0))
-    friendship_gain = random.randint(5, 9)
+    friendship_gain = random.randint(1, 2) if xp_share else random.randint(5, 9)
     if pkmndata.get("held_item") == "soothe-bell":
         friendship_gain = int(friendship_gain * 1.5)
     friendship += friendship_gain
-    pkmndata["friendship"] = min(255, friendship)
+    # Keep lifetime friendship uncapped, matching desktop and XP Share rewards.
+    pkmndata["friendship"] = friendship
 
     pkmndata["pokemon_defeated"] = (
         int(pkmndata.get("pokemon_defeated", 0)) + battles_fought
     )
 
-    # Call db.save_pokemon(updated_entry)
-    db.save_pokemon(pkmndata)
-
-    # 4. If active, also update the in-memory singleton
-    if is_active:
-        mp = main_pokemon_singleton
-        mp.xp = pkmndata["xp"]
-        mp.level = pkmndata["level"]
-        mp.ev = pkmndata["ev"].copy()
-        mp.friendship = pkmndata["friendship"]
-        mp.pokemon_defeated = pkmndata["pokemon_defeated"]
-        if "attacks" in pkmndata:
-            mp.attacks = list(pkmndata["attacks"])
-        mp.invalidate_cp_cache()
-        # Level-up refreshes happen before EV awards. Refresh again after the
-        # final state is applied, including for EV-only mobile progress.
-        mp.update_stats()
-
-    # Only now — the row this function owns is written, so the flush's own
-    # save_pokemon() for a move swap can no longer be clobbered by it. Both
-    # steps belong here for the same reason: publishing only after the save
-    # is what keeps the process-wide queue free of decisions whose row is
-    # still in flight, so a flush scheduled by an earlier grant can drain it
-    # at any point without racing this one.
-    for pending_attack in deferred_move_learns:
-        _queue_move_learn_prompt(
-            companion_id, pkmndata.get("name", ""), pending_attack, db=db
-        )
-    _schedule_move_learn_flush(db=db, logger=logger)
+    return messages, learned, pending

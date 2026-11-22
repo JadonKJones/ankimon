@@ -1217,8 +1217,10 @@ class UpdateDialog(QDialog):
         def thread_stopped():
             # The worker may have changed files even on cancellation or failure.
             from ..functions.sprite_functions import _clear_sprite_cache
+            from ..utils import clear_utils_caches
 
             _clear_sprite_cache()
+            clear_utils_caches()
             closing = self._closing
             try:
                 if not closing and self.sprites_thread is thread:
@@ -1727,9 +1729,9 @@ class UpdateDialog(QDialog):
                     source_name=str(data["number"]),
                     commit_sha=data["head_sha"],
                     extra_warning=(
-                        "⚠ WARNING: Anyone can open a pull request. This code is "
+                        "WARNING: Anyone can open a pull request. This code is "
                         "unreviewed and unreleased — installing it runs unverified "
-                        "code on your computer. Only proceed if you trust this PR. "
+                        "code on your device. Please proceed if you trust this PR. "
                         "Use at your own risk."
                     ),
                 )

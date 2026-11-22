@@ -19,7 +19,7 @@ GROUPS = [
             {
                 "label": "Technical Settings",
                 "settings": [
-                    "SSH Access",
+                    "Allow Background Checks",
                     "Prevent Ankimon News on Startup",
                     "Developer Mode",
                 ],
@@ -67,6 +67,8 @@ GROUPS = [
                     "Cards per Round",
                     "Review Based Damage",
                     "Ignore Learning Cards",
+                    "Heal on Swap",
+                    "HP Regeneration",
                     "Friendship & Time Evolution",
                     "Auto-detect Time Zone",
                     "Time Zone UTC Offset",
@@ -112,7 +114,7 @@ GROUPS = [
         "settings": [
             "Team Overview in Deck Overview",
             "Animate Time",
-            "Show GIFs in Collection",
+            "Show GIFs Across Ankimon",
             "Animated Sprites in Ankimon Window",
             "Show Sprites Across Ankimon",
         ],
@@ -139,6 +141,7 @@ GROUPS = [
                 ("gui.hud_player_sprite", "Player Sprite"),
                 ("gui.hud_enemy_sprite", "Enemy Sprite"),
                 ("gui.hud_xp_bar", "XP Progress Bar"),
+                ("gui.hud_xp_values", "XP Values"),
                 ("gui.hud_hp_bars", "HP Bars"),
                 ("gui.hud_hp_text", "HP Values"),
                 ("gui.hud_pokemon_id", "Pokémon ID"),
@@ -146,7 +149,7 @@ GROUPS = [
                 ("gui.hud_pokemon_lvl", "Pokémon Lvl"),
                 ("gui.hud_pokemon_name", "Pokémon Name"),
                 ("gui.hud_status_badge", "Status Badge"),
-                ("gui.hud_owned_indicator", "Pokeball Icon"),
+                ("gui.hud_owned_indicator", "Pokéball Icon"),
                 ("gui.hud_enemy_shiny_indicator", "Enemy Shiny Star"),
                 ("gui.hud_player_shiny_indicator", "Player Shiny Star"),
                 ("gui.reviewer_text_message_box", "Battle Log"),
