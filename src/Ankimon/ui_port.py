@@ -49,8 +49,19 @@ class HeadlessPresenter:
 
     # --- questions (return a value) ---------------------------------------
 
-    def switch_team_member(self, individual_id: str) -> None:
-        """Make the team member ``individual_id`` the active pokemon. GUI-less: no-op."""
+    def get_evolution_window(self):
+        from .services import services
+        from .utils import is_alive
+
+        return services.evo_window if is_alive(services.evo_window) else None
+
+    def run_on_main(self, callback) -> None:
+        """Run ``callback`` on the GUI thread; headless, there is only this one."""
+        callback()
+
+    def confirm_ev_reset(self, pokemon_name: str, evs: dict) -> bool:
+        events.emit("dialog", dialog="confirm_ev_reset", pokemon=pokemon_name, evs=evs)
+        return False
 
     def choose_move(self, attacks: Sequence[str]) -> Optional[str]:
         """Pick which of ``attacks`` to use this turn. None → caller decides."""

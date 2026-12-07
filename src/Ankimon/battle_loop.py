@@ -1,7 +1,7 @@
 import copy
 import random
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from .services import services
 from .events import events
@@ -25,17 +25,24 @@ from .utils import (
     random_item,
 )
 from .functions.ankimon_hooks_to_poke_engine import (
-    pick_best_move,
-    pick_switch_target,
+    COMPANION_SWITCH,
+    pending_two_turn_moves,
     simulate_battle_with_poke_engine,
     sync_active_pokemon_hp,
 )
-from .functions.pokedex_functions import find_details_move
 from .functions.hp_recovery import (
     REGEN_TICK_SECONDS,
     current_timestamp,
     regenerates,
     swap_heals,
+)
+from .functions.smart_battle import smart_battle_enabled
+from .functions.smart_move_selection import choose_best_move
+from .functions.condition_evolutions import (
+    flush_unsaved_move_uses,
+    move_use_evolution_due,
+    record_move_use,
+    tracked_move,
 )
 from .pyobj.error_handler import show_warning_with_traceback
 
@@ -65,7 +72,7 @@ def _cancel_main_faint_deferral():
 
 
 def mark_swap_turn_lost():
-    """Make a mid-battle swap cost the incoming Pokemon its next attack.
+    """Mark the incoming companion and charge the swap turn cost.
 
     A battle is under way once a round has been fought against a wild Pokemon
     that is still standing; new_pokemon() clears the engine state for each
@@ -73,8 +80,6 @@ def mark_swap_turn_lost():
     (after startup, or right after a catch or defeat) is free, and so is every
     swap under the classic rule (battle.heal_on_swap).
     """
-    if swap_heals(settings_obj):
-        return
     enemy = enemy_pokemon
     try:
         in_battle = (
@@ -85,7 +90,11 @@ def mark_swap_turn_lost():
     except (TypeError, ValueError):
         in_battle = False
     if in_battle:
-        _state.swap_turn_pending = True
+        # Remember the switch even if the player returns to the original
+        # individual before the next review could observe the change.
+        _state.mutator_full_reset = COMPANION_SWITCH
+        if not swap_heals(settings_obj):
+            _state.swap_turn_pending = True
 
 
 def outgoing_hp_for_swap(main_pokemon):
@@ -104,15 +113,11 @@ def outgoing_hp_for_swap(main_pokemon):
 
 
 def publish_active_hp(main_pokemon):
-    """Give the battle under way the HP a swapped-in Pokemon arrives with.
+    """Publish the incoming Pokemon's HP if the engine is still bound to it.
 
-    The engine keeps the active Pokemon's HP between rounds and writes it back
-    after each one. Swapping away and straight back, with no round in between,
-    returns to an engine state still bound to this Pokemon, so the HP it comes
-    back with (rest credited on the bench, or the classic heal-on-swap) must
-    reach that state, or the next round restores the old HP and saves it. Any
-    other swap needs nothing: the state belongs to another individual and the
-    next round rebuilds it. Never raises: the switch is already saved.
+    Switching away and back between reviews can leave an engine snapshot for
+    this same individual until the next round rebuilds it. Keep that snapshot
+    in sync with bench rest or the classic swap heal in the meantime.
     """
     try:
         return sync_active_pokemon_hp(_state.new_state, main_pokemon)
@@ -152,7 +157,9 @@ def _credit_rest_to_active(main_pokemon, state):
             str(individual_id), now=now, heal=regenerates(settings_obj)
         ).get(str(individual_id), 0)
         if isinstance(gained, int) and gained > 0:
-            healed = min(int(main_pokemon.max_hp), int(main_pokemon.current_hp) + gained)
+            healed = min(
+                int(main_pokemon.max_hp), int(main_pokemon.current_hp) + gained
+            )
             main_pokemon.hp = main_pokemon.current_hp = healed
             sync_active_pokemon_hp(state, main_pokemon)
             events.emit("regen", pokemon=main_pokemon.name, gained=gained, hp=healed)
@@ -246,6 +253,8 @@ def _resolve_main_faint_for_enemy(main, enemy):
         reviewer.refresh_hud()
     except Exception:
         pass
+
+
 reviewer_obj = None
 ankimon_tracker_obj = None
 test_window = None
@@ -298,36 +307,6 @@ def _get_cards_per_round() -> int:
     return 2
 
 
-def _auto_switch_if_outmatched():
-    """Switch the active pokemon to a rotation-team member with a better type matchup."""
-    try:
-        rotation = int(settings_obj.get("controls.team_cycle_count", 3))
-    except (TypeError, ValueError):
-        rotation = 3
-    if rotation <= 1:
-        return
-
-    candidates = []
-    for entry in services.db.get_team()[:rotation]:
-        individual_id = entry.get("individual_id")
-        record = services.db.get_pokemon(individual_id) if individual_id else None
-        if record:
-            # Saved rows carry only current_hp; none recorded means unhurt.
-            hp = record.get("current_hp")
-            candidates.append(
-                (individual_id, record.get("type") or [], 1 if hp is None else hp)
-            )
-
-    target = pick_switch_target(
-        getattr(main_pokemon, "individual_id", None),
-        main_pokemon.type,
-        enemy_pokemon.type,
-        candidates,
-    )
-    if target:
-        services.ui.switch_team_member(target)
-
-
 def on_review_card(*args):
     # Startup-readiness gate: a review that arrives before the async boot has
     # finished cannot be battled. Instead of reading exp's raw
@@ -338,12 +317,12 @@ def on_review_card(*args):
     """Process a review event and advance the current battle state."""
     global _state
     s = _state
+    # The Pokémon a move-use evolution is due for this turn, if any.
+    move_use_offer = None
 
     try:
-        multiplier = ankimon_tracker_obj.multiplier
-        user_attack = "splash"
-        enemy_attack = "splash"
-
+        # Uses a busy database refused on earlier turns.
+        flush_unsaved_move_uses()
         battle_sounds = settings_obj.get("audio.battle_sounds")
 
         ankimon_tracker_obj.cards_battle_round += 1
@@ -353,8 +332,6 @@ def on_review_card(*args):
         reviewer_obj.seconds = 0
         reviewer_obj.myseconds = 0
         ankimon_tracker_obj.general_card_count_for_battle += 1
-
-        color = "#F0B27A"
 
         handle_review_count_achievement(total_reviews, achievements)
 
@@ -372,8 +349,8 @@ def on_review_card(*args):
             # never silently dropped; only the popup is skipped.
             item_window = services.test_window
             show_item_popup = settings_obj.get(
-                "gui.pop_up_dialog_message_on_item", True
-            )
+                "gui.show_reviewer_popups", True
+            ) and settings_obj.get("gui.pop_up_dialog_message_on_item", True)
             if show_item_popup and is_alive(item_window):
                 try:
                     item_window.display_item()
@@ -402,27 +379,37 @@ def on_review_card(*args):
             cash_amount *= 2
         if cash_interval > 0 and total_reviews % cash_interval == 0:
             from datetime import date
+
             today_str = str(date.today())
             last_reward_date = settings_obj.get("trainer.last_cash_reward_date", "")
             cash_earned_today = settings_obj.get("trainer.cash_earned_today", 0)
-            
+
             if last_reward_date != today_str:
                 cash_earned_today = 0
                 settings_obj.set("trainer.last_cash_reward_date", today_str)
-            
+
             if cash_earned_today < 400:
                 allowed_amount = min(cash_amount, 400 - cash_earned_today)
                 if allowed_amount > 0:
-                    settings_obj.set("trainer.cash_earned_today", cash_earned_today + allowed_amount)
-                    settings_obj.set("trainer.cash", settings_obj.get("trainer.cash") + allowed_amount)
+                    settings_obj.set(
+                        "trainer.cash_earned_today", cash_earned_today + allowed_amount
+                    )
+                    settings_obj.set(
+                        "trainer.cash",
+                        settings_obj.get("trainer.cash") + allowed_amount,
+                    )
                     trainer_card.cash = settings_obj.get("trainer.cash")
                     try:
                         from .singletons import notify_stats_changed
+
                         notify_stats_changed()
                     except Exception:
                         pass
 
-        if battle_sounds == True and ankimon_tracker_obj.general_card_count_for_battle == 1:
+        if (
+            battle_sounds == True
+            and ankimon_tracker_obj.general_card_count_for_battle == 1
+        ):
             play_sound(enemy_pokemon.id, settings_obj)
 
         # This turn's battle-log line and per-side damage. Only the
@@ -440,61 +427,63 @@ def on_review_card(*args):
             ankimon_tracker_obj.attack_counter = 0
             ankimon_tracker_obj.pokemon_encounter += 1
             multiplier = ankimon_tracker_obj.multiplier
+            review_grade = ankimon_tracker_obj.last_review_grade
+            is_review_based_damage_enabled = settings_obj.get(
+                "battle.review_based_damage", True
+            )
             _credit_rest_to_active(main_pokemon, s.new_state)
 
-            if main_pokemon.hp > 0 and enemy_pokemon.hp > 0:
-                _auto_switch_if_outmatched()
+            user_forced, opponent_forced = pending_two_turn_moves(
+                s.new_state, main_pokemon, s.mutator_full_reset
+            )
 
-            user_attack = pick_best_move(main_pokemon, enemy_pokemon) if main_pokemon.attacks else "splash"
-            enemy_attack = pick_best_move(enemy_pokemon, main_pokemon) if enemy_pokemon.attacks else "splash"
+            enemy_active = (
+                ankimon_tracker_obj.pokemon_encounter > 0 and enemy_pokemon.hp > 0
+            )
+            enemy_attack = "splash"
+            color_move = None
+            if enemy_active and (opponent_forced or multiplier < 1):
+                enemy_attack = opponent_forced or random.choice(
+                    enemy_pokemon.attacks or ["splash"]
+                )
+                color_move = enemy_attack
 
-            if (
-                ankimon_tracker_obj.pokemon_encounter > 0
-                and enemy_pokemon.hp > 0
-                and multiplier < 1
-            ):
-                enemy_move = find_details_move(enemy_attack) or safe_get_random_move(enemy_pokemon.attacks, logger=logger)
-                enemy_move_category = enemy_move.get("category")
-                if enemy_move_category == "Status":
-                    color = "#F7DC6F"
-                elif enemy_move_category == "Special":
-                    color = "#D2B4DE"
-                else:
-                    color = "#F0B27A"
-            else:
-                enemy_attack = "splash"
-
-            move = find_details_move(user_attack) or safe_get_random_move(main_pokemon.attacks, logger=logger)
-            category = move.get("category")
-
-            if (
-                ankimon_tracker_obj.pokemon_encounter > 0
-                and main_pokemon.hp > 0
-                and enemy_pokemon.hp > 0
-            ):
-                if (
-                    settings_obj.get("controls.allow_to_choose_moves") == True
-                    and not s.swap_turn_pending
-                ):
-                    # Real dialog under Anki (QtPresenter); scripted/None headless.
-                    chosen = services.ui.choose_move(main_pokemon.attacks)
-                    if chosen:
-                        user_attack = chosen
-                        move = find_details_move(chosen) or move
-                        category = move.get("category")
-
-                if category == "Status":
-                    color = "#F7DC6F"
-                elif category == "Special":
-                    color = "#D2B4DE"
-                else:
-                    color = "#F0B27A"
-
-            # A swap made since the last round costs this round's attack.
             lost_turn_to_swap = s.swap_turn_pending
+            s.swap_turn_pending = False
             if lost_turn_to_swap:
-                s.swap_turn_pending = False
                 user_attack = "splash"
+            else:
+                user_attack = user_forced or random.choice(
+                    main_pokemon.attacks or ["splash"]
+                )
+
+            if enemy_active and main_pokemon.hp > 0:
+                if not lost_turn_to_swap and not user_forced:
+                    if smart_battle_enabled(settings_obj):
+                        user_attack = choose_best_move(
+                            main_pokemon,
+                            enemy_pokemon,
+                            enemy_attack,
+                            live_state=s.new_state,
+                            mutator_full_reset=s.mutator_full_reset,
+                            fallback=user_attack,
+                            review_grade=review_grade,
+                            review_multiplier=multiplier
+                            if is_review_based_damage_enabled
+                            else None,
+                        )
+                    elif settings_obj.get("controls.allow_to_choose_moves") == True:
+                        user_attack = (
+                            services.ui.choose_move(main_pokemon.attacks) or user_attack
+                        )
+                color_move = user_attack
+
+            color = "#F0B27A"
+            if color_move:
+                category = safe_get_random_move([color_move], logger=logger).get(
+                    "category"
+                )
+                color = {"Status": "#F7DC6F", "Special": "#D2B4DE"}.get(category, color)
 
             results = simulate_battle_with_poke_engine(
                 main_pokemon,
@@ -503,6 +492,8 @@ def on_review_card(*args):
                 enemy_attack,
                 s.mutator_full_reset,
                 s.new_state,
+                review_grade,
+                track_move=tracked_move(main_pokemon.id),
             )
 
             battle_info = results[0]
@@ -534,6 +525,21 @@ def on_review_card(*args):
                 heals_to_opponent += abs(true_dmg_from_user_move)
                 true_dmg_from_user_move = 0
 
+            # Count a landed use toward a move-use evolution (e.g. Stantler ->
+            # Wyrdeer). Offer it on the use that completes it, and again at the
+            # start of each battle while it stays due (say, until the player
+            # travels to the required region).
+            if record_move_use(main_pokemon, battle_info) or (
+                ankimon_tracker_obj.pokemon_encounter == 1
+                and move_use_evolution_due(main_pokemon)
+            ):
+                move_use_offer = _MoveUseOffer(
+                    main_pokemon.individual_id,
+                    main_pokemon.id,
+                    main_pokemon.level,
+                    getattr(main_pokemon, "gender", None),
+                )
+
             main_pokemon.hp = s.new_state.user.active.hp
             main_pokemon.current_hp = s.new_state.user.active.hp
             enemy_pokemon.hp = s.new_state.opponent.active.hp
@@ -544,8 +550,6 @@ def on_review_card(*args):
             )
             enemy_pokemon.battle_status = validate_pokemon_status(enemy_pokemon)
             main_pokemon.battle_status = validate_pokemon_status(main_pokemon)
-
-            is_review_based_damage_enabled = settings_obj.get("battle.review_based_damage", True)
 
             formatted_battle_log = process_battle_data(
                 battle_info=battle_info,
@@ -577,7 +581,9 @@ def on_review_card(*args):
                 )
 
             if lost_turn_to_swap:
-                swapped_name = getattr(main_pokemon, "display_name", None) or main_pokemon.name
+                swapped_name = (
+                    getattr(main_pokemon, "display_name", None) or main_pokemon.name
+                )
                 formatted_battle_log = (
                     f"{swapped_name} is switching in and lost its turn!\n"
                     + (formatted_battle_log or "")
@@ -599,13 +605,19 @@ def on_review_card(*args):
                 multiplier=multiplier,
             )
 
-            if true_dmg_from_enemy_move > 0 and multiplier < 1:
-                reviewer_obj.myseconds = settings_obj.compute_special_variable("animate_time")
-                tooltipWithColour(f" -{true_dmg_from_enemy_move} HP ", "#F06060", x=-200)
+            if true_dmg_from_enemy_move > 0 and (multiplier < 1 or opponent_forced):
+                reviewer_obj.myseconds = settings_obj.compute_special_variable(
+                    "animate_time"
+                )
+                tooltipWithColour(
+                    f" -{true_dmg_from_enemy_move} HP ", "#F06060", x=-200
+                )
                 play_effect_sound(settings_obj, "HurtNormal")
 
             if true_dmg_from_user_move > 0:
-                reviewer_obj.seconds = settings_obj.compute_special_variable("animate_time")
+                reviewer_obj.seconds = settings_obj.compute_special_variable(
+                    "animate_time"
+                )
                 tooltipWithColour(f" -{true_dmg_from_user_move} HP ", "#F06060", x=200)
                 if is_review_based_damage_enabled:
                     if multiplier == 1:
@@ -622,12 +634,16 @@ def on_review_card(*args):
             if int(heals_to_user) != 0:
                 heal_color = "#68FA94" if heals_to_user > 0 else "#F06060"
                 sign = "+" if heals_to_user > 0 else ""
-                tooltipWithColour(f" {sign}{int(heals_to_user)} HP ", heal_color, x=-250)
+                tooltipWithColour(
+                    f" {sign}{int(heals_to_user)} HP ", heal_color, x=-250
+                )
 
             if int(heals_to_opponent) != 0:
                 heal_color = "#68FA94" if heals_to_opponent > 0 else "#F06060"
                 sign = "+" if heals_to_opponent > 0 else ""
-                tooltipWithColour(f" {sign}{int(heals_to_opponent)} HP ", heal_color, x=250)
+                tooltipWithColour(
+                    f" {sign}{int(heals_to_opponent)} HP ", heal_color, x=250
+                )
 
             encounter_replaced = False
             if enemy_pokemon.hp < 1:
@@ -756,9 +772,7 @@ def on_review_card(*args):
             #
             # Auto modes cannot reach here: they replace the encounter, so
             # encounter_replaced is True by this point.
-            enemy_decision_pending = (
-                not encounter_replaced and enemy_pokemon.hp < 1
-            )
+            enemy_decision_pending = not encounter_replaced and enemy_pokemon.hp < 1
             if enemy_decision_pending and _defer_main_faint_until_enemy_resolved(
                 main_pokemon, enemy_pokemon, reviewer_obj, translator
             ):
@@ -807,7 +821,64 @@ def on_review_card(*args):
                 )
             except RuntimeError:
                 pass
+
+        if move_use_offer is not None:
+            _offer_move_use_evolution(move_use_offer)
     except Exception as e:
         show_warning_with_traceback(
             exception=e, message="An error occurred in reviewer:"
+        )
+
+
+class _MoveUseOffer(NamedTuple):
+    """The Pokémon a move-use evolution became due for, as it was that turn."""
+
+    individual_id: str
+    id: int
+    level: int
+    gender: Optional[str]
+
+
+def _offer_move_use_evolution(offer):
+    """Offer the evolution to the Pokémon that earned it this turn.
+
+    A faint or a reward this turn can switch the active companion, so the offer
+    goes to the individual that made the use, wherever it now is. A level-up of
+    that individual this turn has already run the evolution check, and an
+    evolution has changed its species; either way there is nothing to offer.
+    """
+    from .functions.pokedex_functions import check_evolution_for_pokemon, safe_int
+
+    if getattr(main_pokemon, "individual_id", None) == offer.individual_id:
+        pokemon = main_pokemon
+        species, level = pokemon.id, pokemon.level
+        everstone = pokemon.everstone
+        rejected = getattr(pokemon, "evolution_rejected", False)
+        name = pokemon.name
+    else:
+        record = services.db.get_pokemon(offer.individual_id)
+        if not record:
+            return
+        species, level = record.get("id"), record.get("level")
+        everstone = record.get("everstone", False)
+        rejected = record.get("evolution_rejected", False)
+        name = record.get("name")
+    if safe_int(species) != safe_int(offer.id) or safe_int(level) != safe_int(offer.level):
+        return
+    evo_id = check_evolution_for_pokemon(
+        offer.individual_id,
+        offer.id,
+        offer.level,
+        services.ui.get_evolution_window(),
+        everstone,
+        rejected,
+        gender=offer.gender,
+    )
+    if evo_id is not None:
+        events.emit(
+            "evolution_offered",
+            pokemon=name,
+            individual_id=offer.individual_id,
+            trigger="move_use",
+            evo_id=evo_id,
         )

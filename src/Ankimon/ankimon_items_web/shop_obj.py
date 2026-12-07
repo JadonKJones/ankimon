@@ -43,7 +43,7 @@ except ImportError:
             return self
 
 
-from PyQt6.QtCore import QObject, pyqtSlot, QTimer, QByteArray, QVariant
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, QTimer, QByteArray, QVariant
 from PyQt6.QtGui import QColor, QDesktopServices, QIcon
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWidgets import QStackedWidget
@@ -342,9 +342,17 @@ class SettingsBridge(QObject):
 class ItemsBridge(QObject):
     """Items-screen actions — only meaningful when Items is loaded."""
 
+    pokemonChoicesChanged = pyqtSignal()
+
     def __init__(self, window):
         super().__init__()
         self._w = window
+        self._sent_choices = False
+
+    def invalidate_choices(self):
+        if self._sent_choices:
+            self._sent_choices = False
+            self.pokemonChoicesChanged.emit()
 
     @pyqtSlot(str, bool, result="QVariant")
     def buy(self, item_name, is_tm):
@@ -373,11 +381,8 @@ class ItemsBridge(QObject):
     # the modal, then useItemOnPokemon() with the chosen individual_id.
     @pyqtSlot(str, result="QVariant")
     def getPokemonChoices(self, item_name=None):
-        # Each picker (re)open requests a fresh roster: a catch/release/evolution
-        # during reviews changes the captured-Pokémon set without pushing a screen
-        # refresh, so drop the base cache here before rebuilding to avoid serving a
-        # stale roster (JS keeps its own per-context cache for in-modal re-renders).
         self._w._pokemon_choices_cache = None
+        self._sent_choices = True
         return self._w.get_pokemon_choices(item_name)
 
     @pyqtSlot(str, str, result="QVariant")
@@ -405,6 +410,19 @@ class MobileBridge(QObject):
     def __init__(self, window):
         super().__init__()
         self._w = window
+        # The request id of the replay commit in flight, if any.
+        self._committing_replay = None
+        self._current_pending_outcome = None
+
+    def _push_to_mobile_view(self, function_name, *args):
+        """Call ``window.<function_name>(*args)`` in the mobile page, if open."""
+        view = getattr(self._w, "webview_mobile", None)
+        if not is_alive(self._w) or not is_alive(view):
+            return
+        call = ", ".join(json.dumps(arg) for arg in args)
+        view.page().runJavaScript(
+            f"if (window.{function_name}) {{ window.{function_name}({call}); }}"
+        )
 
     @pyqtSlot(result="QVariant")
     def getMobileStatus(self) -> dict:
@@ -911,6 +929,9 @@ class MobileBridge(QObject):
 
     @pyqtSlot(str, result="QVariant")
     def resolveNext(self, companion_id: str = "") -> dict:
+        if self._committing_replay is not None:
+            # A new preview would replace the outcome being saved. Retry later.
+            return {"busy": True}
         try:
             # Lazy import: mobile_sync is a later unit — benign error if absent.
             from ..functions.mobile_sync import resolve_next
@@ -984,10 +1005,7 @@ class MobileBridge(QObject):
                     else:
                         result_data = sim_res
 
-                    import json
-
-                    js = f"if (window.onResolveNextReady) {{ window.onResolveNextReady({json.dumps(result_data)}); }}"
-                    self._w.webview_mobile.page().runJavaScript(js)
+                    self._push_to_mobile_view("onResolveNextReady", result_data)
 
                 QueryOp(
                     parent=self._w, op=run_sim, success=on_sim_success
@@ -1004,8 +1022,21 @@ class MobileBridge(QObject):
                 )
             return {"success": False, "error": str(e)}
 
-    @pyqtSlot(str, result="QVariant")
-    def commitReplayOutcome(self, choice: str) -> dict:
+    @pyqtSlot(str, str, result="QVariant")
+    def commitReplayOutcome(self, choice: str, request_id: str = "") -> dict:
+        """Save the previewed battle; the result follows by ``onReplayCommitted``.
+
+        Returns ``{"loading": true}`` once the save is queued. The result is then
+        pushed to ``window.onReplayCommitted(request_id, result)`` after the
+        worker commits, possibly before this slot's own reply reaches the page.
+        Any other reply is final and nothing is pushed.
+        """
+        if self._committing_replay is not None:
+            return {
+                "success": False,
+                "busy": True,
+                "error": "This battle is already being saved.",
+            }
         try:
             # Lazy import: mobile_sync is a later unit — benign error if absent.
             from ..functions.mobile_sync import commit_replay_outcome
@@ -1013,27 +1044,38 @@ class MobileBridge(QObject):
             db = services.db
             if db is None:
                 return {"success": False, "error": "Database service is uninitialized."}
-            settings_obj = services.settings
-            trainer_card = services.trainer_card
-            main_pokemon = services.main_pokemon
-            achievements_dict = services.achievements
-            logger = services.logger
-            outcome_data = getattr(self, "_current_pending_outcome", None)
+            outcome_data = self._current_pending_outcome
+            self._committing_replay = request_id
+
+            def finished(result):
+                self._committing_replay = None
+                # Committed, or never committable: either way this outcome is
+                # done. A newer preview stored meanwhile stays.
+                if (
+                    result.get("success") or result.get("stale")
+                ) and self._current_pending_outcome is outcome_data:
+                    self._current_pending_outcome = None
+                self._push_to_mobile_view("onReplayCommitted", request_id, result)
 
             res = commit_replay_outcome(
                 choice=choice,
                 outcome_data=outcome_data,
                 db=db,
-                settings_obj=settings_obj,
-                trainer_card=trainer_card,
-                main_pokemon=main_pokemon,
-                achievements_dict=achievements_dict,
-                logger=logger,
+                settings_obj=services.settings,
+                trainer_card=services.trainer_card,
+                main_pokemon=services.main_pokemon,
+                achievements_dict=services.achievements,
+                logger=services.logger,
+                on_complete=finished,
             )
-            if res.get("success"):
-                self._current_pending_outcome = None
+            if not res.get("loading"):
+                # Refused before any work was queued: this reply is the result.
+                self._committing_replay = None
+                if res.get("stale") and self._current_pending_outcome is outcome_data:
+                    self._current_pending_outcome = None
             return res
         except Exception as e:
+            self._committing_replay = None
             import traceback
 
             logger = services.logger
@@ -1111,6 +1153,7 @@ class MobileBridge(QObject):
                                 "name": name,
                                 "level": level,
                                 "sprite_path": sprite_path,
+                                "shiny": shiny,
                                 "type": pkmn_type,
                                 "inactive": is_inactive,
                             }
@@ -2900,6 +2943,7 @@ class AnkimonItemsWeb(QDialog):
 
     def _invalidate_pokemon_cache(self):
         self._pokemon_choices_cache = None
+        self.bridge.invalidate_choices()
         # The Team screen's roster picker keeps its own snapshot (ProfileData.
         # _roster_cache); a catch / release / evolution that stales the Items
         # picker stales that one too, so drop both on the same events.
