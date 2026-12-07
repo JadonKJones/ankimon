@@ -312,7 +312,11 @@ def _auto_switch_if_outmatched():
         individual_id = entry.get("individual_id")
         record = services.db.get_pokemon(individual_id) if individual_id else None
         if record:
-            candidates.append((individual_id, record.get("type") or [], record.get("hp", 0)))
+            # Saved rows carry only current_hp; none recorded means unhurt.
+            hp = record.get("current_hp")
+            candidates.append(
+                (individual_id, record.get("type") or [], 1 if hp is None else hp)
+            )
 
     target = pick_switch_target(
         getattr(main_pokemon, "individual_id", None),

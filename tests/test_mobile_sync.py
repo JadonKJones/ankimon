@@ -16,6 +16,7 @@ Tier-1 venv; ``aqt`` / ``anki`` / ``PyQt6`` are stubbed so any lazy import of a
 sibling module resolves without a real Anki/Qt runtime.
 """
 
+import contextlib
 import os
 import sys
 import types
@@ -1099,6 +1100,17 @@ class _FakeCompanionDB:
     def save_pokemon(self, pkmndata):
         self.rows[pkmndata["individual_id"]] = dict(pkmndata)
 
+    # The reward path's atomic API (identity check + locked read/modify/write).
+    def identity_token(self):
+        return ("fake", id(self))
+
+    @contextlib.contextmanager
+    def pokemon_reward_transaction(self, individual_id, *, expected_db_identity=None):
+        pokemon = self.get_pokemon(individual_id)
+        yield pokemon
+        if pokemon is not None:
+            self.save_pokemon(pokemon)
+
 
 class _FakeCompanionSingleton:
     def __init__(self, individual_id):
@@ -1113,7 +1125,7 @@ class _FakeCompanionSingleton:
     def invalidate_cp_cache(self):
         pass
 
-    def update_stats(self):
+    def update_stats(self, **kwargs):
         pass
 
 
@@ -1159,6 +1171,8 @@ def test_off_main_thread_move_learn_is_queued_not_dropped(monkeypatch):
     monkeypatch.setattr(ms, "_schedule_move_learn_flush", lambda **kw: None)
 
     db = _FakeCompanionDB(_full_moveset_row("OFFTHREAD"))
+    # The reward only prompts while its save is still the live one.
+    monkeypatch.setattr(services, "db", db, raising=False)
 
     _run_off_thread(
         ms._attribute_xp_and_evs_to_companion,
@@ -1246,6 +1260,8 @@ def test_flush_landing_mid_attribution_cannot_lose_the_move(monkeypatch):
     monkeypatch.setattr(services, "ui", _Presenter(), raising=False)
 
     db = _InterleavingDB(_full_moveset_row("RACE"))
+    # The reward only prompts while its save is still the live one.
+    monkeypatch.setattr(services, "db", db, raising=False)
 
     _run_off_thread(
         ms._attribute_xp_and_evs_to_companion,

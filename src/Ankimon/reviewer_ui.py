@@ -208,15 +208,6 @@ def cycle_team_pokemon():
     global _team_cycle_index, _team_cycle_pokemon_ids
 
     try:
-        from .functions.update_main_pokemon import (
-            _apply_loaded_hp,
-        )
-        from .functions.hp_recovery import (
-            USER_ACTION_WAIT_MS,
-            credit_rest,
-            swap_heals,
-        )
-
         cycle_count = _team_cycle_count()
         if cycle_count <= 1:
             tooltip("Team cycling is disabled (set rotation limit > 1 in Team Select)")
