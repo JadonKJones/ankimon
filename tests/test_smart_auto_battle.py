@@ -349,8 +349,8 @@ def test_smart_battle_is_off_by_default():
 @pytest.mark.parametrize("choose, smart, half", [
     (False, False, False),
     (True, False, True),
-    (False, True, True),
-    (True, True, True),  # not stacked: still just 50%
+    (False, True, False),  # Smart Battle keeps full XP
+    (True, True, True),
 ])
 def test_xp_penalty_matches_allow_choosing_moves(choose, smart, half):
     settings = _Settings({

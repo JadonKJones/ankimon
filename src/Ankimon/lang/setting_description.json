@@ -1,6 +1,6 @@
 {
     "battle.automatic_battle": "Set automatic battle mode for wild Pokémon interactions when enemy HP is 0. \n[0: Disabled, 1: Auto-catch, 2: Auto-defeat (to gain XP), 3: Catch if NEW Pokémon (not in collection), otherwise defeat].",
-    "battle.smart_battle": "Uses your strongest move and sends out your best team member for each new wild Pokémon. 50% Pokémon and Trainer XP, like Allow Choosing Moves.",
+    "battle.smart_battle": "Uses your strongest move and sends out your best team member for each new wild Pokémon.",
     "battle.team_level_gap": "Smart Battle only: sends out team members within this many levels of your lowest. 0 = off.",
     "battle.auto_catch_wishlist": "List of Pokémon IDs that are always caught when encountered, regardless of other auto-catch settings.",
     "battle.auto_catch_legendary": "Always catch Legendary Pokémon when encountered.",
@@ -9,6 +9,7 @@
     "battle.auto_catch_starter": "Always catch Starter Pokémon when encountered.",
     "battle.auto_catch_mega": "Always catch Mega Evolution Pokémon when encountered.",
     "battle.auto_catch_gmax": "Always catch Gigantamax Pokémon when encountered.",
+    "battle.auto_catch_paradox": "Always catch Paradox Pokémon when encountered.",
     "battle.auto_catch_regional": "Always catch Regional Form Pokémon when encountered.",
     "battle.cards_per_round": "Number of cards to review per round until the next battle action. (For dynamic values use a-b [e.g. 1-3])",
     "battle.daily_average": "Set the amount of Cards you want to review per day.",
@@ -53,6 +54,7 @@
     "gui.hud_hp_text": "Show or hide the current/max HP values text on the reviewer HUD.",
     "gui.hud_pokemon_id": "Show or hide the Pokédex ID next to Pokémon names on the reviewer HUD.",
     "gui.hud_pokemon_gen": "Show or hide the generation next to Pokémon names on the reviewer HUD.",
+    "gui.hud_pokemon_gender": "Show or hide the gender symbol (♂/♀) next to Pokémon names on the reviewer HUD. Genderless Pokémon show no symbol.",
     "gui.hud_pokemon_lvl": "Show or hide the level next to Pokémon names on the reviewer HUD.",
     "gui.hud_pokemon_name": "Show or hide Pokémon names on the reviewer HUD.",
     "gui.hud_status_badge": "Show or hide the wild Pokémon status/type badge on the reviewer HUD.",

@@ -4,8 +4,7 @@ When on, the active Pokémon always uses its strongest move
 (``smart_move_selection``) and, at each new wild encounter, the best team
 member for the matchup is sent out (``smart_team_switch``).
 
-Because that plays at least as well as choosing moves by hand, it carries the
-same 50% Pokémon and Trainer XP penalty as ``controls.allow_to_choose_moves``.
+Unlike ``controls.allow_to_choose_moves``, it does not reduce XP.
 """
 
 
@@ -21,11 +20,8 @@ def smart_battle_enabled(settings):
 
 
 def reduced_xp(settings):
-    """True when the 50% XP penalty applies: Allow Choosing Moves or Smart
-    Battle (not stacked)."""
+    """True when the 50% XP penalty applies: Allow Choosing Moves only."""
     try:
-        if _truthy(settings.get("controls.allow_to_choose_moves", False)):
-            return True
+        return _truthy(settings.get("controls.allow_to_choose_moves", False))
     except Exception:
-        pass
-    return smart_battle_enabled(settings)
+        return False
