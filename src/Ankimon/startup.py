@@ -27,7 +27,13 @@ from .utils import (
     load_collected_pokemon_ids,
     count_items_and_rewrite,
 )
-from .functions.encounter_functions import generate_random_pokemon
+from .functions.encounter_functions import check_id_ok, generate_random_pokemon
+from .functions.encounter_persistence import (
+    apply_saved_encounter,
+    load_current_encounter,
+    mark_encounter_active,
+    save_current_encounter,
+)
 from .functions.hp_recovery import regenerates
 from .functions.pokedex_functions import warm_evolution_caches
 from .functions.tm_learnset import warm_tm_learnset_cache
@@ -215,7 +221,7 @@ def run_startup_ui_callbacks(results):
             rate_path,
         )
 
-        show_migration_dialog_if_needed(
+        migrated = show_migration_dialog_if_needed(
             ankimon_db,
             mypokemon_path,
             mainpokemon_path,
@@ -228,8 +234,19 @@ def run_startup_ui_callbacks(results):
             rate_path,
         )
 
-        if _main_window_deleted():
+        if _main_window_deleted() or not migrated:
+            # A partial database must not trigger starter selection or gameplay.
             return None
+
+        # Core loaded a JSON preview before the dialog. Refresh the object
+        # already shared by the tracker and windows with the verified identity
+        # and any progress preserved from an earlier import.
+        from .functions.update_main_pokemon import update_main_pokemon
+
+        refreshed, _ = update_main_pokemon(main_pokemon)
+        if refreshed is not main_pokemon:
+            # The starter may have been released since an earlier attempt.
+            main_pokemon.update_stats(**refreshed.to_dict())
 
         # The background half (run_startup_background_checks) computed
         # collected_pokemon_ids and needs_starter against the still-empty
@@ -335,6 +352,15 @@ def _generate_first_enemy_background():
     except Exception:
         pass
 
+    # Resume the encounter from the last session instead of rolling a new one,
+    # unless its generation has since been switched off in the settings.
+    try:
+        saved = load_current_encounter(ankimon_db)
+        if saved is not None and check_id_ok(saved["id"]):
+            return {"saved": saved}
+    except Exception as e:
+        logger.log("error", f"Could not load the saved encounter: {e}")
+
     main_pokemon_level = main_pokemon.level if hasattr(main_pokemon, "level") else 5
 
     try:
@@ -345,6 +371,17 @@ def _generate_first_enemy_background():
 
 
 def _apply_first_enemy(enemy_info):
+    if isinstance(enemy_info, dict) and "saved" in enemy_info:
+        try:
+            apply_saved_encounter(enemy_pokemon, enemy_info["saved"])
+            mark_encounter_active(ankimon_db)
+            ankimon_tracker_obj.randomize_battle_scene()
+            return
+        except Exception as e:
+            logger.log("error", f"Could not restore the saved encounter: {e}")
+            enemy_info = generate_random_pokemon(
+                getattr(main_pokemon, "level", 5), ankimon_tracker_obj
+            )
     (
         name,
         id,
@@ -391,3 +428,9 @@ def _apply_first_enemy(enemy_info):
     enemy_pokemon.hp = max_hp
     enemy_pokemon.max_hp = max_hp
     ankimon_tracker_obj.randomize_battle_scene()
+    # Remember it right away, so a restart before the first new encounter
+    # resumes this one too.
+    try:
+        save_current_encounter(ankimon_db, enemy_pokemon)
+    except Exception as e:
+        logger.log("error", f"Could not save the current encounter: {e}")

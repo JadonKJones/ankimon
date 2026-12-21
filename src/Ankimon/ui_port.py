@@ -29,6 +29,10 @@ from typing import Optional, Sequence
 
 from .events import events
 
+# Answer of ``choose_move`` when the player flees instead of using a move. Not a
+# valid move name, so it can't collide with a real choice.
+FLEE_CHOICE = "__flee__"
+
 
 class HeadlessPresenter:
     """Default, GUI-less presenter: records intent, returns scripted answers.
@@ -63,8 +67,14 @@ class HeadlessPresenter:
         events.emit("dialog", dialog="confirm_ev_reset", pokemon=pokemon_name, evs=evs)
         return False
 
+    def show_battle_items(self) -> None:
+        events.emit("dialog", dialog="battle_items")
+
     def choose_move(self, attacks: Sequence[str]) -> Optional[str]:
-        """Pick which of ``attacks`` to use this turn. None → caller decides."""
+        """Pick which of ``attacks`` to use this turn. None → caller decides.
+
+        :data:`FLEE_CHOICE` means the player flees instead of attacking.
+        """
         events.emit(
             "dialog",
             dialog="choose_move",
@@ -101,11 +111,12 @@ class HeadlessPresenter:
     ) -> Optional[list]:
         """Pick which moves to keep from ``attacks`` plus ``new_attacks``.
 
-        One dialog per Pokemon per battle, used when an XP Share recipient
-        learns several moves at once. Headless, ``replace_policy`` drives the
-        answer like :meth:`choose_attack_to_replace`: ``"reject"`` keeps the
-        current set, ``"first"`` overwrites from the first slot onward, and a
-        move name overwrites that one slot with the first new move.
+        One dialog per Pokemon per battle, used when the active Pokemon or an
+        XP Share recipient levels up with a full moveset. Headless,
+        ``replace_policy`` drives the answer like
+        :meth:`choose_attack_to_replace`: ``"reject"`` keeps the current set,
+        ``"first"`` overwrites from the first slot onward, and a move name
+        overwrites that one slot with the first new move.
 
         Parameters
         ----------
@@ -143,6 +154,20 @@ class HeadlessPresenter:
             chosen=chosen,
         )
         return chosen
+
+    def choose_sync(self, title, message, options=(), *, pairing_code=None):
+        """Cancel unless a presenter explicitly selects an action."""
+        events.emit("dialog", dialog="save_sync", title=title)
+        return None
+
+    def refresh_mobile(self):
+        events.emit("mobile_status_changed")
+
+    def enter_sync_code(self):
+        return None
+
+    def sync_notice(self, message):
+        self.notify("info", message)
 
     # --- notifications (no return) ----------------------------------------
 

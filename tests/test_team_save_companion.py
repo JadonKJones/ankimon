@@ -130,6 +130,23 @@ def pd_module(monkeypatch, tmp_path):
     resources_mod.trainer_sprites_path = tmp_path
     monkeypatch.setitem(sys.modules, "Ankimon.resources", resources_mod)
 
+    # Saving a team that changes the companion goes through the battle loop's
+    # swap helpers (faint deferral, outgoing HP). Fake them like the other
+    # stubbed modules so the save is tested in isolation.
+    battle_loop_mod = types.ModuleType("Ankimon.battle_loop")
+    battle_loop_mod._main_faint_pending_for = lambda *a, **k: False
+    battle_loop_mod.outgoing_hp_for_swap = lambda pokemon: getattr(
+        pokemon, "current_hp", None
+    )
+    battle_loop_mod._cancel_main_faint_deferral = lambda *a, **k: None
+    battle_loop_mod.mark_swap_turn_lost = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "Ankimon.battle_loop", battle_loop_mod)
+
+    hp_recovery_mod = types.ModuleType("Ankimon.functions.hp_recovery")
+    hp_recovery_mod.USER_ACTION_WAIT_MS = 0
+    hp_recovery_mod.swap_heals = lambda settings: False
+    monkeypatch.setitem(sys.modules, "Ankimon.functions.hp_recovery", hp_recovery_mod)
+
     for name in ("Ankimon.functions",):
         pkg = types.ModuleType(name)
         pkg.__path__ = [str(_SRC / name.replace(".", "/"))]
@@ -137,7 +154,7 @@ def pd_module(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, name, pkg)
 
     update_main_pokemon_mod = types.ModuleType("Ankimon.functions.update_main_pokemon")
-    update_main_pokemon_mod.update_main_pokemon = lambda *a, **k: None
+    update_main_pokemon_mod.update_main_pokemon = lambda *a, **k: (None, False)
     monkeypatch.setitem(
         sys.modules, "Ankimon.functions.update_main_pokemon", update_main_pokemon_mod
     )

@@ -97,24 +97,38 @@ class Reviewer_Manager:
         active_window = mw.app.activeWindow()
         if active_window is not None and active_window is not mw:
             return False
+        overlay = self.settings.get("gui.battle_log_position") == "overlay"
+        if (
+            self._battle_messages is not None
+            and self._battle_messages.overlay != overlay
+        ):
+            self._clear_battle_messages()
         if self._battle_messages is None:
             from .reviewer_messages import ReviewerMessages
 
-            layout = mw.mainLayout
-            index = layout.indexOf(mw.bottomWeb)
-            if index < 0:
-                return False
-            self._battle_messages = ReviewerMessages(layout.parentWidget())
-            layout.insertWidget(index, self._battle_messages)
+            if overlay:
+                # A child of the card can float over its content without
+                # reserving a row or covering the answer buttons.
+                self._battle_messages = ReviewerMessages(mw.web, overlay=True)
+            else:
+                layout = mw.mainLayout
+                index = layout.indexOf(mw.bottomWeb)
+                if index < 0:
+                    return False
+                self._battle_messages = ReviewerMessages(layout.parentWidget())
+                layout.insertWidget(index, self._battle_messages)
         self._battle_messages.display(message, color, position, period)
         return True
 
-    def reviewer_reset_life_bar_inject(self):
-        """Clear per-session HUD state when the battle/review session ends."""
+    def _clear_battle_messages(self):
         if self._battle_messages is not None:
             self._battle_messages.hide()
             self._battle_messages.deleteLater()
             self._battle_messages = None
+
+    def reviewer_reset_life_bar_inject(self):
+        """Clear per-session HUD state when the battle/review session ends."""
+        self._clear_battle_messages()
         self.life_bar_injected = False
         self._ownership_cache.clear()
         self._last_state = None
@@ -410,6 +424,13 @@ class Reviewer_Manager:
             )
         elif not hp_in_sync:
             self._hp_sync_key = None
+
+        # The bottom bar is independent of the HUD. Update it after saving HP
+        # but before a hidden or cached HUD can skip the repaint.
+        if getattr(mw, "state", None) == "review":
+            from ..reviewer_ui import refresh_battle_buttons
+
+            refresh_battle_buttons()
 
         # Hidden HUDs still need to save damage before another UI reloads HP.
         if int(self.settings.get("gui.show_mainpkmn_in_reviewer")) == 3:

@@ -9,6 +9,7 @@ its return, swallowed rules, and overrides that source-level brace checks miss.
 from __future__ import annotations
 
 import itertools
+import json
 import pathlib
 import sys
 import uuid
@@ -48,9 +49,7 @@ def _seed_valid_active_pokemon(session):
     main_pokemon = reviewer.main_pokemon
     assert main_pokemon is not None, "probe fixture: no active main Pokémon"
 
-    individual_id = getattr(main_pokemon, "individual_id", None) or str(
-        uuid.uuid4()
-    )
+    individual_id = getattr(main_pokemon, "individual_id", None) or str(uuid.uuid4())
 
     saved_row = {
         "individual_id": individual_id,
@@ -121,6 +120,148 @@ def _seed_valid_active_pokemon(session):
         "probe fixture: seeded active Pokémon row has no current_hp"
     )
     return individual_id
+
+
+def _check_bottom_actions(session, view):
+    """Anki keeps one bottom document while the HUD and encounter change."""
+    from types import SimpleNamespace
+    from aqt.reviewer import Reviewer
+    from Ankimon import reviewer_ui
+
+    mw = session.aqt.mw
+    page = view.page()
+    mw.state = "review"
+    mw.bottomWeb = SimpleNamespace(eval=page.runJavaScript)
+    s = session.services
+    enemy = s.enemy_pokemon
+    enemy.hp = 1
+    enemy.ability = "Keen Eye"
+    reviewer = Reviewer()
+    # Fake Anki's _bottomHTML is empty. Supply the native side cells, the
+    # space taken by four grading buttons and the bridge.
+    loaded = []
+    view.loadFinished.connect(loaded.append)
+    view.resize(1000, 100)
+    view.setHtml(
+        "<style>body { margin: 0 } .stat > button { font: 13px sans-serif; "
+        "box-sizing: content-box; margin: 0 9px; min-width: 60px; "
+        "padding: 3px 12px; border: 1px solid }</style>"
+        '<table id="innertable" width="100%" cellspacing="0" cellpadding="0"><tr>'
+        '<td class="stat"><button>Edit</button></td>'
+        '<td id="middle" style="min-width:416px">Good</td>'
+        '<td class="stat"><button id="more">More</button></td></tr></table>'
+        "<script>function pycmd(command) { window.clicked = command; }</script>"
+        + reviewer._bottomHTML()
+    )
+    assert _wait_until(lambda: bool(loaded)) and loaded[-1], "bottom bar did not load"
+
+    def visible_actions():
+        return _run_javascript(
+            page,
+            """Array.from(document.querySelectorAll('#ankimon-actions button'))
+                .filter(b => b.offsetWidth).map(b => { b.click(); return window.clicked; })""",
+        )
+
+    def visible_keys():
+        return _run_javascript(
+            page,
+            """Array.from(document.querySelectorAll('#ankimon-actions button[data-key]'))
+                .filter(b => b.offsetWidth).map(b => b.dataset.key)""",
+        )
+
+    live = ["ankimon_flee", "ankimon_items", "team_cycle"]
+    assert visible_actions() == live
+    assert visible_keys() == []
+    # Resizing should move the same controls into their own row and back.
+    for width, rows in ((584, 2), (1000, 1)):
+        view.resize(width, 100)
+        assert _wait_until(
+            lambda: (
+                _run_javascript(page, "document.querySelectorAll('tr').length") == rows
+            )
+        )
+        assert _wait_until(
+            lambda: _run_javascript(page, "window.clicked") == "ankimon_resize"
+        )
+        assert visible_actions() == live
+        assert _run_javascript(
+            page,
+            "document.getElementById('more').getBoundingClientRect().right <= innerWidth",
+        )
+    for queued in (True, False):
+        reviewer._linkHandler("ankimon_flee")
+        assert _run_javascript(
+            page,
+            """(() => {
+                const flee = document.getElementById('ankimon-flee');
+                return [flee.getAttribute('aria-pressed'), flee.innerText.includes('✓')];
+            })()""",
+        ) == [str(queued).lower(), queued]
+    for styled in (False, True):
+        s.settings.set("gui.hud_styling", styled)
+        enemy.hp = 0
+        s.reviewer.refresh_hud()
+        assert visible_actions() == ["defeat", "catch", "team_cycle"]
+        enemy.hp = 1
+        s.reviewer.refresh_hud()
+        assert visible_actions() == live
+    reviewer_ui.setup_reviewer_ui("6", "5", "legacy")
+    assert visible_actions() == ["defeat", "catch", "team_cycle"]
+    reviewer_ui.setup_reviewer_ui("6", "5", "disabled")
+    assert visible_actions() == []
+    assert (
+        _run_javascript(page, "document.getElementById('middle').innerText") == "Good"
+    )
+    reviewer_ui.setup_reviewer_ui("6", "5", "on")
+    assert visible_actions() == live
+    for mode in ("hide_reviewer", "hide_both", "hide_items", "all"):
+        s.settings.set("controls.shortcut_labels", mode)
+        reviewer_ui.setup_reviewer_ui("6", "5", "on")
+        assert visible_keys() == (
+            [] if mode in ("hide_reviewer", "hide_both") else ["5", "6", "9"]
+        )
+        assert visible_actions() == live
+    # A longer binding should remain visible without crowding the grading buttons.
+    _run_javascript(
+        page,
+        """window.ankimonSetKeys({defeat: "Ctrl+K", catch: "Ctrl+J", team_cycle: "9"})""",
+    )
+    assert (
+        _run_javascript(
+            page,
+            """document.querySelector('#ankimon-extra-row [data-binding="catch"]').dataset.key""",
+        )
+        == "Ctrl+J"
+    )
+    # Already narrow: changing labels can wrap the third button without
+    # crossing the media-query breakpoint. Ask Anki to grow and shrink.
+    view.resize(584, 100)
+    assert _wait_until(lambda: _run_javascript(page, "innerWidth") == 584)
+    height = "document.querySelector('#ankimon-extra-row').offsetHeight"
+    normal = _run_javascript(page, height)
+    assert normal > 0
+    for show in (True, False):
+        keys = (
+            {
+                key: "Ctrl+Alt+Shift+Meta+PageDown"
+                for key in ("defeat", "catch", "team_cycle")
+            }
+            if show
+            else {}
+        )
+        _run_javascript(
+            page, f"window.clicked = ''; window.ankimonSetKeys({json.dumps(keys)})"
+        )
+        assert _wait_until(
+            lambda: _run_javascript(page, "window.clicked") == "ankimon_resize"
+        )
+        current = _run_javascript(page, height)
+        if show:
+            assert current > normal
+        else:
+            assert current == normal
+        assert visible_actions() == live
+    assert not page.errors, page.errors
 
 
 def main():
@@ -266,6 +407,9 @@ def main():
                         - parseFloat(track.borderLeftWidth) - parseFloat(track.borderRightWidth),
                     xpOverflow: track.overflow,
                     viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+                    hpLabel: rect('hp-display'),
+                    logInset: window.__ankimonHud.battleLogInset(220),
+                    wideLogInset: window.__ankimonHud.battleLogInset(innerWidth),
                     hpColor: hp.color, hpBackground: hp.backgroundColor,
                     lifePosition: style('life-bar').position,
                     lifeHeight: parseFloat(style('life-bar').height),
@@ -323,6 +467,13 @@ def main():
         assert result["lifeHeight"] > 0, (case, result)
         assert result["xpHeight"] > 0, (case, result)
         assert result["mainBar"] == (mode > 0), (case, result)
+        # A narrow log clears HP text in both battle layouts, even with XP
+        # pinned to the top. Wider logs may also need to clear the sprites.
+        log_bottom = result["viewportHeight"] - result["logInset"]
+        assert 0 < log_bottom <= result["hpLabel"]["top"] + 0.5, (case, result)
+        if width == 1280:
+            assert abs(log_bottom - result["hpLabel"]["top"]) < 0.5, (case, result)
+        assert result["logInset"] <= result["wideLogInset"] < 500, (case, result)
         assert result["xpVisible"], (case, result)
         # Appending a rule to the exact emitted CSS also detects an unclosed
         # final block that would otherwise silently swallow future additions.
@@ -341,9 +492,12 @@ def main():
 
     if len(sys.argv) > 1:
         assert view.grab().save(sys.argv[1]), "could not save screenshot"
+    _run_javascript(page, "window.__ankimonHud.clear()")
+    assert _run_javascript(page, "window.__ankimonHud.battleLogInset(220)") == 0
+    _check_bottom_actions(session, view)
     print(
         f"PASS: Chromium {qWebEngineChromiumVersion()}, Styling-off reproduction "
-        f"and recovery, {cases} HUD viewport/layout/theme/XP cases"
+        f"and recovery, {cases} HUD viewport/layout/theme/XP cases, live battle buttons"
     )
     view.close()
     return 0

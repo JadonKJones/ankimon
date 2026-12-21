@@ -41,6 +41,7 @@ GROUPS = [
                 "label": "Auto-Battle Rules",
                 "settings": [
                     "Automatic Battle",
+                    "What Counts as Collected?",
                     "Smart Battle",
                     "Team Level Gap",
                     "Always Catch Wishlist",
@@ -48,20 +49,33 @@ GROUPS = [
                 "chip_group": {
                     "label": "Always Catch Tiers",
                     "description": (
-                        "In automatic battle mode, Pokémon of these tiers are always caught "
-                        "regardless of your collection status or mode setting. "
-                        "Shiny Pokémon are always caught automatically."
+                        "In Automatic Battle, selected tiers are always caught, even if you "
+                        "choose Defeat at 0 HP. For other tiers, that choice overrides "
+                        "shiny and wishlist auto-catches for this encounter."
                     ),
                     "keys": [
                         ("battle.auto_catch_legendary", "Legendary"),
-                        ("battle.auto_catch_mythical",  "Mythical"),
-                        ("battle.auto_catch_ultra",     "Ultra Beast"),
-                        ("battle.auto_catch_paradox",   "Paradox"),
-                        ("battle.auto_catch_starter",   "Starter"),
-                        ("battle.auto_catch_mega",      "Mega"),
-                        ("battle.auto_catch_gmax",      "Gigantamax"),
-                        ("battle.auto_catch_regional",  "Regional Form"),
+                        ("battle.auto_catch_mythical", "Mythical"),
+                        ("battle.auto_catch_ultra", "Ultra Beast"),
+                        ("battle.auto_catch_paradox", "Paradox"),
+                        ("battle.auto_catch_mega", "Mega"),
+                        ("battle.auto_catch_gmax", "Gigantamax"),
+                        ("battle.auto_catch_regional", "Regional Form"),
+                        ("battle.auto_catch_starter", "Starter"),
                     ],
+                    "note": {
+                        "icon_label": "About Starter encounters",
+                        "html": (
+                            "Starters are currently event-exclusive and unavailable "
+                            "through wild encounters. Keep an eye on the "
+                            '<a href="https://discord.gg/BDF9XJ2mqa" '
+                            'class="settings-note-link" '
+                            'data-url="https://discord.gg/BDF9XJ2mqa">Ankimon Discord</a> '
+                            "for events and giveaways - especially announcements in #announcements - "
+                            "and check out the many other channels for active community activities, "
+                            "such as #count-to-xxx!"
+                        ),
+                    },
                 },
             },
             {
@@ -104,8 +118,8 @@ GROUPS = [
             {
                 "label": "Fight Hotkeys",
                 "settings": [
-                    "Key for Defeat",
-                    "Key for Catching",
+                    "Key for Flee or Defeat",
+                    "Key for Items or Catch",
                     "Key for Team Cycling",
                     "Key for Opening/Closing Ankimon",
                     "Allow Choosing Moves",
@@ -135,7 +149,10 @@ GROUPS = [
             "Show Main Pokémon in Reviewer",
             "Hide HUD on Reviewer Startup",
             "Show Pokémon Buttons",
+            "Shortcut Labels",
             "Show Reviewer Pop-Ups",
+            "Battle Log Position",
+            "Show Missed & Blocked Attacks",
             "Message Box Display Time",
             "HP Bar Thickness",
             "Reviewer Image as GIF",
@@ -286,6 +303,37 @@ ACTIVE_REGION_OPTIONS = [
     {"value": "hisui", "label": "Hisui (Gen 8)"},
     {"value": "paldea", "label": "Paldea (Gen 9)"},
 ]
+
+
+# The web and native settings screens share labels and stored value types.
+SELECT_OPTIONS = {
+    "controls.pokemon_buttons": [
+        {"value": "disabled", "label": "Disabled"},
+        {"value": "legacy", "label": "Legacy"},
+        {"value": "on", "label": "On"},
+    ],
+    "controls.shortcut_labels": [
+        {"value": "all", "label": "Show all"},
+        {"value": "hide_reviewer", "label": "Hide reviewer keys (5, 6, 9)"},
+        {"value": "hide_items", "label": "Hide item keys (1–9, 0, -, =)"},
+        {"value": "hide_both", "label": "Hide both"},
+    ],
+    "battle.automatic_battle": [
+        {"value": 0, "label": "Manual"},
+        {"value": 1, "label": "Auto-catch"},
+        {"value": 2, "label": "Auto-defeat (gain XP)"},
+        {"value": 3, "label": "Catch if uncollected"},
+    ],
+    "battle.auto_catch_scope": [
+        {"value": "collection", "label": "Current collection (Living Dex)"},
+        {"value": "history", "label": "Ankidex history"},
+    ],
+    "gui.battle_log_position": [
+        {"value": "below", "label": "Below card"},
+        {"value": "overlay", "label": "Over card (classic)"},
+    ],
+    "misc.active_region": ACTIVE_REGION_OPTIONS,
+}
 
 
 def validate_and_clamp(config, original=None):

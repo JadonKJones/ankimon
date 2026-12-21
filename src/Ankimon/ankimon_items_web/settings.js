@@ -30,6 +30,12 @@
     const GIF_TOGGLE_AUTO_SYNC_KEYS = [
         'gui.reviewer_image_gif',
     ];
+    // Event-exclusive tiers (Starter): never persisted as a toggle. Clicking
+    // only flashes the chip's border light blue, so the control still responds
+    // without pretending the tier can be enabled.
+    const EVENT_ONLY_CHIP_KEYS = [
+        'battle.auto_catch_starter',
+    ];
 
     function initChannel(cb) {
         if (typeof qt === 'undefined' || !qt.webChannelTransport) {
@@ -146,7 +152,8 @@
         row.className = 'setting-row';
         row.dataset.key = setting.key;
         row.dataset.label = (setting.label || '').toLowerCase();
-        row.dataset.desc = (setting.description || '').toLowerCase();
+        row.dataset.desc = [setting.description, ...(setting.options || []).map(o => o.label)]
+            .join(' ').toLowerCase();
 
         // Info column
         const info = document.createElement('div');
@@ -175,6 +182,10 @@
         control.className = 'setting-control';
         control.appendChild(buildControl(setting));
         row.appendChild(control);
+
+        if (setting.note && setting.note.html) {
+            row.appendChild(buildSettingNote(setting.note));
+        }
 
         return row;
     }
@@ -551,10 +562,23 @@
             btn.type = 'button';
             btn.className = 'setting-chip';
             btn.dataset.key = chip.key;
+            const eventOnly = EVENT_ONLY_CHIP_KEYS.includes(chip.key);
+            if (eventOnly) btn.classList.add('event-exclusive');
             const current = (Object.prototype.hasOwnProperty.call(state.edits, chip.key))
                 ? state.edits[chip.key] : chip.value;
-            if (current) btn.classList.add('active');
+            if (current && !eventOnly) btn.classList.add('active');
             btn.textContent = chip.label;
+            if (eventOnly) {
+                btn.addEventListener('click', () => {
+                    // Restart the flash when clicked repeatedly mid-animation.
+                    btn.classList.remove('flash');
+                    void btn.offsetWidth;
+                    btn.classList.add('flash');
+                });
+                btn.addEventListener('animationend', () => btn.classList.remove('flash'));
+                wrap.appendChild(btn);
+                return;
+            }
             btn.addEventListener('click', () => {
                 if (
                     ['gui.hud_xp_bar', 'gui.hud_hp_bars'].includes(chip.key)
@@ -581,6 +605,35 @@
             wrap.appendChild(btn);
         });
         return wrap;
+    }
+
+    function buildSettingNote(note) {
+        const row = document.createElement('div');
+        row.className = 'settings-note';
+        const icon = document.createElement('span');
+        icon.className = 'settings-note-icon';
+        if (note.icon_label) icon.setAttribute('aria-label', note.icon_label);
+        icon.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            + '<circle cx="12" cy="12" r="9.25"></circle>'
+            + '<circle cx="12" cy="7.5" r="1.25" fill="currentColor" stroke="none"></circle>'
+            + '<path d="M12 11v6" stroke-linecap="round"></path>'
+            + '</svg>';
+        const text = document.createElement('p');
+        text.className = 'settings-note-text';
+        text.innerHTML = note.html;
+        // Outbound links open in the user's default browser, never in the
+        // embedded web view (which would navigate away from Settings).
+        text.querySelectorAll('a.settings-note-link').forEach((link) => {
+            link.addEventListener('click', (event) => {
+                event.preventDefault();
+                const url = link.dataset.url;
+                if (bridge && bridge.openExternalLink && url) {
+                    bridge.openExternalLink(url);
+                }
+            });
+        });
+        row.append(icon, text);
+        return row;
     }
 
     function markChipRowDirty(rowKey) {
@@ -692,8 +745,9 @@
     function buildSelect(setting) {
         const sel = document.createElement('select');
         sel.className = 'setting-select';
+        sel.setAttribute('aria-label', setting.label);
         const current = currentValue(setting);
-        (setting.options || []).forEach((opt, i) => {
+        (setting.options || []).forEach((opt) => {
             const o = document.createElement('option');
             o.value = (opt.value === null || opt.value === undefined) ? '__null__' : String(opt.value);
             o.textContent = opt.label;
@@ -701,8 +755,10 @@
             sel.appendChild(o);
         });
         sel.addEventListener('change', () => {
-            const raw = sel.value === '__null__' ? null : sel.value;
-            setEdit(setting.key, raw);
+            if (sel.selectedIndex < 0) return;
+            // Preserve the schema value (including numeric battle modes and null regions).
+            setEdit(setting.key, setting.options[sel.selectedIndex].value);
+            if (setting.key === 'battle.automatic_battle') applySearchFilter();
             updateDirtyUI();
             markRowDirty(setting.key);
         });
@@ -877,12 +933,20 @@
     // ---------- Search ----------
     function applySearchFilter() {
         const q = state.search;
+        const catchUncollected = getSettingValue('battle.automatic_battle') === 3;
+        const matches = row => !q || row.dataset.label.includes(q) || row.dataset.desc.includes(q);
+        // Searching either setting should leave the mode selector accessible.
+        const battleMatch = Array.from(document.querySelectorAll(
+            '.setting-row[data-key="battle.automatic_battle"], .setting-row[data-key="battle.auto_catch_scope"]'
+        )).some(matches);
         const empty = document.getElementById('settings-empty');
         let visible = 0;
         document.querySelectorAll('.settings-group').forEach((groupEl) => {
             let groupVisible = 0;
             groupEl.querySelectorAll('.setting-row').forEach((row) => {
-                const hit = !q || row.dataset.label.includes(q) || row.dataset.desc.includes(q);
+                let hit = matches(row);
+                if (row.dataset.key === 'battle.automatic_battle') hit = battleMatch;
+                if (row.dataset.key === 'battle.auto_catch_scope') hit = battleMatch && catchUncollected;
                 row.classList.toggle('hidden', !hit);
                 if (hit) groupVisible++;
             });

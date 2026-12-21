@@ -116,6 +116,9 @@ class FakeDB:
     def get_user_data(self, key, default=None):
         return self.user_data.get(key, default)
 
+    def set_user_data(self, key, value):
+        self.user_data[key] = value
+
 
 class FakeEnemy:
     def __init__(self):
@@ -126,6 +129,8 @@ class FakeEnemy:
 
     def update_stats(self, **kwargs):
         self.update_kwargs = kwargs
+        for key, value in kwargs.items():
+            setattr(self, key, value)
 
     def calculate_max_hp(self):
         return 42
@@ -157,13 +162,6 @@ class FakeBackupManager:
 
     def on_anki_close(self):
         pass
-
-
-class FakeCloudSync:
-    instances = []
-
-    def __init__(self, logger, settings_obj):
-        type(self).instances.append(self)
 
 
 class FakeCheckFiles:
@@ -226,6 +224,7 @@ def startup_env(monkeypatch, tmp_path):
         starter_window=starter_window,
         folders_exist=True,
         run_backup_error=None,
+        gen_ok=True,
     )
 
     def run_backup():
@@ -275,6 +274,7 @@ def startup_env(monkeypatch, tmp_path):
         _stub_module(
             "Ankimon.functions.encounter_functions",
             generate_random_pokemon=rec("generate_random_pokemon", ENEMY_INFO),
+            check_id_ok=lambda id_num: env.gen_ok,
         ),
     )
     monkeypatch.setitem(
@@ -529,6 +529,58 @@ def test_ui_callbacks_apply_first_enemy_and_reset_tracker(startup_env):
     assert env.tracker.pokemon_encounter == 0
 
 
+SAVED_ENCOUNTER = {
+    "name": "Snorlax",
+    "id": 143,
+    "level": 40,
+    "ability": "thick-fat",
+    "type": ["Normal"],
+    "base_stats": {"hp": 160, "atk": 110, "def": 65, "spa": 65, "spd": 110, "spe": 30},
+    "attacks": ["body-slam"],
+    "iv": {"hp": 31},
+    "ev": {"hp": 0},
+    "nature": "adamant",
+    "shiny": True,
+    "current_hp": 77,
+}
+
+
+def test_fresh_first_enemy_is_saved(startup_env):
+    env = startup_env
+    env.mod.run_startup_ui_callbacks(env.mod.run_startup_background_checks())
+
+    saved = env.db.user_data["current_encounter"]
+    assert saved["name"] == "Pikachu"
+    assert saved["id"] == 25
+    assert saved["current_hp"] == 42
+
+
+def test_saved_encounter_is_resumed_instead_of_rerolled(startup_env):
+    env = startup_env
+    env.db.user_data["current_encounter"] = dict(SAVED_ENCOUNTER)
+
+    results = env.mod.run_startup_background_checks()
+    assert not _called(env, "generate_random_pokemon")
+    env.mod.run_startup_ui_callbacks(results)
+
+    assert env.enemy.update_kwargs["name"] == "Snorlax"
+    assert env.enemy.update_kwargs["shiny"] is True
+    assert env.enemy.update_kwargs["current_hp"] == 77
+    assert env.enemy.update_kwargs["volatile_status"] == set()
+    assert _called(env, "randomize_battle_scene")
+
+
+def test_saved_encounter_from_disabled_generation_is_rerolled(startup_env):
+    env = startup_env
+    env.db.user_data["current_encounter"] = dict(SAVED_ENCOUNTER)
+    env.gen_ok = False
+
+    env.mod.run_startup_ui_callbacks(env.mod.run_startup_background_checks())
+
+    assert _called(env, "generate_random_pokemon")
+    assert env.enemy.update_kwargs["name"] == "Pikachu"
+
+
 def test_ui_callbacks_show_downloader_and_keep_checker_alive(startup_env):
     env = startup_env
     env.folders_exist = False
@@ -588,6 +640,49 @@ def test_migration_dialog_shown_only_when_not_migrated(startup_env):
     assert results["is_migrated"] is False
     env.mod.run_startup_ui_callbacks(results)
     assert len(_called(env, "show_migration_dialog_if_needed")) == 1
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_successful_migration_refreshes_the_shared_main(
+    startup_env, monkeypatch, released
+):
+    env = startup_env
+    env.db.migrated = False
+    results = env.mod.run_startup_background_checks()
+    dialog = sys.modules["Ankimon.pyobj.migration_dialog"]
+    monkeypatch.setattr(dialog, "show_migration_dialog_if_needed", lambda *args: True)
+    refreshed = []
+    placeholder = SimpleNamespace(to_dict=lambda: {"level": 5})
+    env.main_pokemon.update_stats = lambda **fields: vars(env.main_pokemon).update(
+        fields
+    )
+
+    def refresh(main):
+        refreshed.append(main)
+        return (placeholder if released else main), released
+
+    monkeypatch.setitem(
+        sys.modules,
+        "Ankimon.functions.update_main_pokemon",
+        _stub_module(
+            "Ankimon.functions.update_main_pokemon",
+            update_main_pokemon=refresh,
+        ),
+    )
+    env.mod.run_startup_ui_callbacks(results)
+    assert refreshed == [env.main_pokemon]
+    assert env.main_pokemon.level == (5 if released else 32)
+
+
+def test_cancelled_migration_does_not_start_a_new_save(startup_env, monkeypatch):
+    env = startup_env
+    env.db.migrated = False
+    env.db.pokemon_count = 0
+    results = env.mod.run_startup_background_checks()
+    dialog = sys.modules["Ankimon.pyobj.migration_dialog"]
+    monkeypatch.setattr(dialog, "show_migration_dialog_if_needed", lambda *args: False)
+    assert env.mod.run_startup_ui_callbacks(results) is None
+    assert not env.starter_window.calls
 
 
 def test_developer_archive_backup_is_deferred_until_after_readiness(startup_env):
@@ -944,9 +1039,6 @@ def boot_env(monkeypatch):
         "Ankimon.pyobj.backup_manager": _stub_module(
             "Ankimon.pyobj.backup_manager", BackupManager=FakeBackupManager
         ),
-        "Ankimon.pyobj.cloud_sync": _stub_module(
-            "Ankimon.pyobj.cloud_sync", CloudSync=FakeCloudSync
-        ),
         "Ankimon.events": _stub_module(
             "Ankimon.events", events=SimpleNamespace(emit=rec("events.emit"))
         ),
@@ -1246,15 +1338,14 @@ def test_menu_gets_base_call_shape_no_none_placeholders(boot_env):
 
     menu = _first(boot_env, "create_menu_actions")
     args = menu[1]
-    assert len(args) == 32
+    assert len(args) == 31
     # exp passed 11 None placeholders; the port passes base's real objects.
     assert not any(arg is None for arg in args)
     assert args[0] is True  # database_complete
     assert args[1] is True  # online_connectivity (real result)
     assert args[2] is boot_env.singletons.item_window
     assert args[3] is boot_env.singletons.test_window
-    assert args[-2] is mod.backup_manager
-    assert args[-1] is mod.cloud_sync
+    assert args[-1] is mod.backup_manager
 
 
 def test_reviewer_ui_called_with_base_three_arg_signature(boot_env):

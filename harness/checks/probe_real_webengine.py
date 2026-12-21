@@ -92,10 +92,132 @@ def _edit_and_save(page, key, value):
 
 def _wait_for_saved(page):
     return _wait_until(
-        lambda: _run_javascript(
-            page, "document.getElementById('save-status')?.textContent"
-        ) == "All saved"
+        lambda: (
+            _run_javascript(page, "document.getElementById('save-status')?.textContent")
+            == "All saved"
+        )
     )
+
+
+def _check_auto_catch_scope(page, settings):
+    """Mode 3 reveals the choice during search and saves alongside the battle log."""
+    from Ankimon.singletons import get_settings_window
+
+    result = _run_javascript(
+        page,
+        """
+        (() => {
+            const mode = document.querySelector('[data-key="battle.automatic_battle"] select');
+            const scope = document.querySelector('[data-key="battle.auto_catch_scope"] select');
+            const position = document.querySelector('[data-key="gui.battle_log_position"] select');
+            const save = document.getElementById('save-btn');
+            const search = document.getElementById('settings-search');
+            const choose = (input, value) => {
+                input.value = value;
+                input.dispatchEvent(new Event('change', {bubbles: true}));
+            };
+            search.value = 'Automatic Battle';
+            search.dispatchEvent(new Event('input', {bubbles: true}));
+            const visible = value => {
+                choose(mode, value);
+                return scope.getClientRects().length > 0;
+            };
+            const states = [1, 2, 3, 0].map(visible);
+            const clean = save.disabled;
+            choose(mode, 3);
+            const initial = scope.value;
+            choose(scope, 'history');
+            search.value = 'Battle Log Position';
+            search.dispatchEvent(new Event('input', {bubbles: true}));
+            if (!position.getClientRects().length) return {missing: 'Battle Log Position'};
+            const initialPosition = position.value;
+            choose(position, 'below');
+            save.click();
+            return {states, clean, initial, initialPosition};
+        })()
+        """,
+    )
+    assert result == {
+        "states": [False, False, True, False],
+        "clean": True,
+        "initial": "collection",
+        "initialPosition": "overlay",
+    }, result
+    assert _wait_for_saved(page)
+    config = settings.load_config()
+    assert config["battle.automatic_battle"] == 3
+    assert config["battle.auto_catch_scope"] == "history"
+    assert config["gui.battle_log_position"] == "below"
+
+    # The legacy window must see the same values and keep unsaved edits local.
+    native = get_settings_window()
+    native.show_window()
+    mode = native.input_widgets["battle.automatic_battle"]
+    scope = native.input_widgets["battle.auto_catch_scope"]
+    assert scope.isVisible() and scope.currentData() == "history"
+    assert native.input_widgets["gui.battle_log_position"].currentData() == "below"
+    mode.setCurrentIndex(mode.findData(2))
+    native.search_bar.setText("Living Dex")
+    assert mode.isVisible() and not scope.isVisible()
+    assert settings.get("battle.automatic_battle") == 3
+    mode.setCurrentIndex(mode.findData(3))
+    assert scope.isVisible() and scope.currentData() == "history"
+    native.close()
+
+
+def _check_reviewer_buttons(page, settings):
+    """A saved web choice must round-trip into the native settings window."""
+    from Ankimon.singletons import get_settings_window
+
+    key = "controls.pokemon_buttons"
+    hints = "controls.shortcut_labels"
+    options = [["disabled", "Disabled"], ["legacy", "Legacy"], ["on", "On"]]
+    result = _run_javascript(
+        page,
+        """
+        (() => {
+            const search = document.getElementById('settings-search');
+            search.value = 'Show Pokémon Buttons';
+            search.dispatchEvent(new Event('input', {bubbles: true}));
+            const select = document.querySelector('[data-key="controls.pokemon_buttons"] select');
+            if (!select || !select.getClientRects().length) return null;
+            const initial = select.value;
+            const options = Array.from(select.options, o => [o.value, o.text]);
+            const hints = document.querySelector('[data-key="controls.shortcut_labels"] select');
+            if (hints.value !== 'hide_reviewer') return {unexpectedDefault: hints.value};
+            hints.value = 'hide_items';
+            hints.dispatchEvent(new Event('change', {bubbles: true}));
+            select.value = 'legacy';
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+            document.getElementById('save-btn').click();
+            return {initial, options};
+        })()
+        """,
+    )
+    assert result == {"initial": "on", "options": options}, result
+    assert _wait_for_saved(page)
+    assert settings.load_config()[key] == "legacy"
+    assert settings.get(hints) == "hide_items"
+    native = get_settings_window()
+    native.show_window()
+    native.search_bar.setText("Show Pokémon Buttons")
+    combo = native.input_widgets[key]
+    assert combo.isVisible() and combo.currentData() == "legacy"
+    native.search_bar.setText("Shortcut Labels")
+    hint_combo = native.input_widgets[hints]
+    assert hint_combo.isVisible() and hint_combo.currentData() == "hide_items"
+    assert [hint_combo.itemData(i) for i in range(hint_combo.count())] == [
+        "all",
+        "hide_reviewer",
+        "hide_items",
+        "hide_both",
+    ]
+    assert [
+        [combo.itemData(i), combo.itemText(i)] for i in range(combo.count())
+    ] == options
+    combo.setCurrentIndex(combo.findData("disabled"))
+    assert settings.get(key) == "legacy"
+    native.close()
 
 
 def _check_mobile_companion_names(window, db):
@@ -115,7 +237,9 @@ def _check_mobile_companion_names(window, db):
     assert _wait_until(lambda: SCREEN_MOBILE in window.ready_screens)
     page = window.webview_mobile.page()
     status = {"pending_count": 1, "team_status": window._mobile_bridge.getTeamStatus()}
-    labels = _run_javascript(page, f"""
+    labels = _run_javascript(
+        page,
+        f"""
         (() => {{
             window.initializeMobile({json.dumps(status)});
             renderReplayTeamSelector({json.dumps(team[1]["individual_id"])});
@@ -126,7 +250,8 @@ def _check_mobile_companion_names(window, db):
                 selected: names('.active-selected .replay-member-name'),
             }};
         }})()
-    """)
+    """,
+    )
     assert labels == {
         "grid": [nickname, "✨ " + nickname],
         "picker": [nickname, "✨ " + nickname],
@@ -134,8 +259,61 @@ def _check_mobile_companion_names(window, db):
     }, labels
 
 
+def _check_menu_navigation(window):
+    """Menu actions should reveal their target even when the shell is already open."""
+    from Ankimon import menu_buttons
+
+    def visit(menu, label, screen, condition):
+        (action,) = [a for a in menu.actions() if a.text() == label]
+        action.trigger()
+        assert _wait_until(
+            lambda: (
+                window.current_screen == screen
+                and screen in window.ready_screens
+                and _run_javascript(window.stack.currentWidget().page(), condition)
+            )
+        ), label
+
+    profile = menu_buttons.profile_menu
+    hidden = "document.getElementById('sprite-modal').classList.contains('hidden')"
+    visit(profile, "Choose Trainer Sprite", "profile", "!" + hidden)
+    visit(
+        profile,
+        "Achievements",
+        "profile",
+        hidden
+        + " && document.getElementById('badges-section').getBoundingClientRect().top < innerHeight",
+    )
+    visit(
+        profile,
+        "Trainer Card",
+        "profile",
+        hidden + " && document.querySelector('.content-scroll').scrollTop === 0",
+    )
+
+    game = menu_buttons.game_menu
+    active = "document.querySelector('.nav-item.active')?.dataset.filter"
+    visit(game, "Item Shop", "items", active + " === 'in_shop'")
+    page = window.stack.currentWidget().page()
+    # Open the confirmation without buying a reroll, even on a new trainer's budget.
+    assert _wait_until(
+        lambda: _run_javascript(
+            page,
+            """document.getElementById('reroll-btn').dispatchEvent(new MouseEvent('click'));
+            !document.getElementById('confirm-modal').classList.contains('hidden')""",
+        )
+    )
+    visit(
+        game,
+        "Item Bag",
+        "items",
+        active
+        + " === 'owned' && document.getElementById('confirm-modal').classList.contains('hidden')",
+    )
+
+
 def main() -> int:
-    session = start_real_session(webengine=True, require_webengine=True)
+    session = start_real_session(first_run=True, webengine=True, require_webengine=True)
 
     from Ankimon.ankimon_items_web.shop_obj import SCREEN_SETTINGS
     from Ankimon.singletons import get_items_window
@@ -254,13 +432,12 @@ def main() -> int:
     }, saved_state
 
     replacement_secret = "webengine-replacement-api-secret"
-    replace_state = _edit_and_save(
-        page, "leaderboard.api_key", replacement_secret
-    )
+    replace_state = _edit_and_save(page, "leaderboard.api_key", replacement_secret)
     assert replace_state == {"ok": True, "becameDirty": True}, replace_state
     assert _wait_until(
-        lambda: session.services.settings.get("leaderboard.api_key")
-        == replacement_secret
+        lambda: (
+            session.services.settings.get("leaderboard.api_key") == replacement_secret
+        )
     ), "Replacing the API key through the real browser did not persist"
     assert _wait_for_saved(page), "API-key replacement never completed its UI refresh"
 
@@ -311,11 +488,14 @@ def main() -> int:
         "placeholder": "Enter your API key",
     }, cleared_dom
 
+    _check_auto_catch_scope(page, session.services.settings)
+    _check_reviewer_buttons(page, session.services.settings)
     _check_mobile_companion_names(window, session.services.db)
+    _check_menu_navigation(window)
     print(
         "probe_real_webengine: OK "
         f"({page_state['rowCount']} settings rows, real QWebEngine, "
-        "DOM save + API-key lifecycle persisted, mobile companion badges rendered)"
+        "DOM save + API-key lifecycle persisted, mobile companion badges and menu navigation checked)"
     )
     window.close()
     return 0

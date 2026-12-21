@@ -663,3 +663,96 @@ def test_reselecting_the_current_main_does_not_cost_a_turn(collection_dialog):
     sys.modules["Ankimon.battle_loop"].mark_swap_turn_lost.assert_not_called()
     # Its HP did not change either, so the battle has nothing new to learn.
     sys.modules["Ankimon.battle_loop"].publish_active_hp.assert_not_called()
+
+
+def test_switch_missing_pokedex_species_preserves_name_and_base_stats(
+    collection_dialog, monkeypatch
+):
+    """Switching to a custom/Mariomon Pokémon not in pokedex.json must keep its name and base_stats."""
+    monkeypatch.setattr(
+        collection_dialog, "search_pokedex_by_id", lambda _: "Pokémon not found"
+    )
+    looked_up = []
+
+    def _fake_search_pokedex(name, key):
+        looked_up.append((name, key))
+        return []
+
+    monkeypatch.setattr(collection_dialog, "search_pokedex", _fake_search_pokedex)
+    custom_stats = {"hp": 90, "atk": 106, "def": 86, "spa": 55, "spd": 65, "spe": 70}
+    stored = _stored_pokemon(
+        id=20108,
+        name="angrysun",
+        base_stats=custom_stats,
+        current_hp=120,
+        hp=120,
+    )
+
+    main, db = _call(collection_dialog, stored)
+
+    assert ("angrysun", "baseStats") in looked_up
+    assert main.name == "angrysun"
+    assert main.base_stats == custom_stats
+    assert main.hp == 120
+    assert db.saved_main[-1]["name"] == "angrysun"
+    assert db.saved_main[-1]["base_stats"] == custom_stats
+
+
+def test_switch_missing_pokedex_with_corrupt_base_stats_does_not_crash(
+    collection_dialog, monkeypatch
+):
+    monkeypatch.setattr(
+        collection_dialog, "search_pokedex_by_id", lambda _: "Pokémon not found"
+    )
+    monkeypatch.setattr(collection_dialog, "search_pokedex", lambda _n, _k: [])
+    stored = _stored_pokemon(
+        id=99999,
+        name="unknownmon",
+        base_stats={"hp": None},
+        current_hp=10,
+        hp=10,
+    )
+
+    main, db = _call(collection_dialog, stored)
+
+    assert main.name == "unknownmon"
+    assert main.base_stats == collection_dialog._PokemonObject._DEFAULT_BASE_STATS
+    assert main.max_hp > 0
+    assert db.saved_main[-1]["base_stats"] == main.base_stats
+
+
+def test_a_pc_box_switch_keeps_each_pokemons_own_status(collection_dialog):
+    """The PC box builds the incoming Pokemon from scratch, so the switch has
+    to bench the outgoing Pokemon's lasting status and bring back the incoming
+    one's, as the reviewer's cycle does."""
+    pokemon_obj = sys.modules["Ankimon.pyobj.pokemon_obj"]
+    pokemon_obj._benched_statuses.clear()
+    PokemonObject = collection_dialog._PokemonObject
+    live = PokemonObject(
+        name="pikachu", id=25, shiny=False, level=5, ability="Static",
+        type=["Electric"], gender="M", growth_rate="medium", captured_date=None,
+        tier="Normal", individual_id="outgoing-uuid", base_stats=dict(_BASE_STATS),
+    )
+    live.battle_status = "psn"
+    outgoing_row = live.to_dict()
+    db = _FakeDB(existing_main=outgoing_row)
+    collection_dialog.mw.ankimon_db = db
+    picks = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+
+    def pick(row):
+        db._main = {**db._main, "individual_id": live.individual_id}
+        collection_dialog.MainPokemon(row, live, *picks)
+
+    pick(_stored_pokemon())
+    assert live.individual_id == "incoming-uuid"
+    assert live.battle_status == "fighting"  # the poison stayed with Pikachu
+
+    live.battle_status = "par"
+    pick(_stored_pokemon(individual_id="incoming-uuid"))  # re-selecting it
+    assert live.battle_status == "par"
+
+    pick({**outgoing_row, "id": 150, "name": "mewtwo"})
+    assert live.individual_id == "outgoing-uuid"
+    assert live.battle_status == "psn"  # and came back with it
+    pick(_stored_pokemon())
+    assert live.battle_status == "par"

@@ -16,6 +16,7 @@ from .pyobj.settings import Settings
 from .pyobj.InfoLogger import ShowInfoLogger
 
 from .functions.battle_functions import calculate_hp
+from .functions.item_usage import KUBFU_SCROLLS, is_berry_or_gem
 from .functions.pokedex_functions import (
     find_details_move,
     items_cost_index_for,
@@ -400,13 +401,21 @@ USELESS_ITEMS = {
 }
 
 
-# Keep the bundled item names available to the daily shop when downloaded
-# sprites are missing. Review rewards use the same registry when downloaded
-# item sprites are absent.
+# Both review rewards and the daily shop can use bundled sprites. The scrolls
+# have a zero price in items.csv, so they only drop during reviews.
 _BUNDLED_ITEM_SPRITES = {
-    "linking-cord": addon_dir / "addon_sprites" / "items" / "linking-cord.png",
+    name: addon_dir / "addon_sprites" / "items" / f"{name}.png"
+    for name in ("linking-cord", "shiny-charm", *KUBFU_SCROLLS)
 }
-for _prefix in ("health", "muscle", "resist", "genius", "clever", "swift", "fresh-start"):
+for _prefix in (
+    "health",
+    "muscle",
+    "resist",
+    "genius",
+    "clever",
+    "swift",
+    "fresh-start",
+):
     _BUNDLED_ITEM_SPRITES[f"{_prefix}-mochi"] = (
         addon_dir / "addon_sprites" / "items" / f"{_prefix}-mochi.png"
     )
@@ -426,6 +435,10 @@ def clear_utils_caches():
     global _random_item_cache
     _random_item_cache = None
 
+    from .functions.pokemon_functions import invalidate_shiny_charm_cache
+
+    invalidate_shiny_charm_cache()
+
 
 def random_item() -> Optional[str]:
     """Grant and return a random item with an available sprite.
@@ -444,7 +457,8 @@ def random_item() -> Optional[str]:
             seen_names.add(name)
 
             # The EV reset is sold through the rotating Mart.
-            if name == "fresh-start-mochi" or name in USELESS_ITEMS:
+            # prevents shiny-charm to be dropped random.
+            if name in ("fresh-start-mochi", "shiny-charm") or name in USELESS_ITEMS:
                 return
             if name.endswith(
                 ("-ball", "-repel", "-incense", "-fang", "dust", "-piece", "-nugget")
@@ -528,7 +542,7 @@ def daily_item_list():
         return []
 
     # Items with these suffixes will be excluded from the daily shop
-    excluded_suffixes = ["dust", "-piece", "-nugget", "-berry"]
+    excluded_suffixes = ["dust", "-piece", "-nugget"]
     # Add full item names here to exclude them from the daily shop, e.g., ["master-ball"]
 
     files = os.listdir(items_path)
@@ -546,6 +560,7 @@ def daily_item_list():
         if (
             get_item_price(item_name) == 0
             or item_name in USELESS_ITEMS
+            or is_berry_or_gem(item_name)
             or any(item_name.endswith(suffix) for suffix in excluded_suffixes)
         ):
             continue
@@ -564,6 +579,15 @@ def daily_item_list():
 # Function to give an item to the player
 def give_item(item_name: str, item_type: Optional[str] = None):
     """Gives an item to the user."""
+    if item_name == "shiny-charm":
+        # The shiny-odds lookup is cached until invalidated, so a charm that
+        # arrives through the shop (or a drop) must force a fresh read before
+        # the next encounter rolls.
+        # Lazy import: utils <-> pokemon_functions import cycle.
+        from .functions.pokemon_functions import invalidate_shiny_charm_cache
+
+        invalidate_shiny_charm_cache()
+
     db = services.db
 
     # Get current item or create new
@@ -1166,9 +1190,7 @@ def sql_tier_membership_clause(column: str = "json_extract(data, '$.tier')") -> 
     so an equality test hides every Paradox Legendary from both filters. This
     compares against each comma-separated name instead.
     """
-    return (
-        f"instr(',' || replace({column}, ' ', '') || ',', ',' || ? || ',') > 0"
-    )
+    return f"instr(',' || replace({column}, ' ', '') || ',', ',' || ? || ',') > 0"
 
 
 def missing_tiers(stored, canonical) -> list[str]:

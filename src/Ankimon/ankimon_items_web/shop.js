@@ -17,6 +17,7 @@
         tm: 'TM',
         heal: 'Heal',
         pokeball: 'Ball',
+        escape: 'Escape',
         evolution: 'Evolution',
         fossil: 'Fossil',
         ev: 'EV Training',
@@ -95,6 +96,9 @@
         // is a one-shot from Python — it's only present on the push that
         // follows a menu click, so it won't override the user's own filtering.
         if (data && data.initial_view) {
+            // A dialog from the previous view can still cover the requested one.
+            closeConfirm();
+            if (state.picker.open) closePicker();
             setView(data.initial_view);
         }
         const urls = (data.items || []).map((i) => i.image_url).filter(Boolean);
@@ -338,6 +342,8 @@
         if (nameEl) {
             nameEl.textContent = item.ui_name || item.name;
         }
+        const category = card.querySelector('.cat-pill');
+        if (category) category.textContent = item.unavailable_label || CATEGORY_LABELS[item.category];
 
         // Update price pill
         let priceEl = card.querySelector('.shop-card-price-pill');
@@ -434,10 +440,10 @@
             t.textContent = item.move_type_label || item.move_type;
             t.style.background = TYPE_COLORS[item.move_type.toLowerCase()] || 'var(--border-main)';
             tagsRow.appendChild(t);
-        } else if (CATEGORY_LABELS[item.category]) {
+        } else if (item.unavailable_label || CATEGORY_LABELS[item.category]) {
             const c = document.createElement('span');
             c.className = 'cat-pill';
-            c.textContent = CATEGORY_LABELS[item.category];
+            c.textContent = item.unavailable_label || CATEGORY_LABELS[item.category];
             tagsRow.appendChild(c);
         }
         card.appendChild(tagsRow);
@@ -639,13 +645,14 @@
         hint.className = 'affordability-hint';
 
         const ownedQty = item.owned_quantity || 0;
-        const blockedTm = item.is_tm && ownedQty > 0;
+        // TMs and the Shiny Charm can only be bought once.
+        const alreadyOwned = ownedQty > 0 && (item.is_tm || item.name.toLowerCase() === 'shiny-charm');
         const unaffordable = state.data.cash < (item.price || 0);
 
         if (item.in_shop) {
             const buy = document.createElement('button');
             buy.className = 'det-action-btn buy';
-            if (blockedTm) {
+            if (alreadyOwned) {
                 buy.disabled = true;
                 buy.innerHTML = '<span>Already Owned</span>';
             } else if (unaffordable) {
@@ -661,29 +668,36 @@
         if (ownedQty > 0 && !item.is_tm) {
             const use = document.createElement('button');
             use.className = 'det-action-btn use';
-            const label = useLabelFor(item);
-            use.innerHTML = '<span>' + label + '</span><span class="det-action-meta">x' + ownedQty + '</span>';
-            use.onclick = () => onUse(item);
+            use.disabled = !!item.use_disabled;
+            const label = document.createElement('span');
+            label.textContent = use.disabled ? item.unavailable_label : useLabelFor(item);
+            const count = document.createElement('span');
+            count.className = 'det-action-meta';
+            count.textContent = 'x' + ownedQty;
+            use.append(label, count);
+            if (!use.disabled) use.onclick = () => onUse(item);
             actions.appendChild(use);
         }
 
         if (actions.childElementCount === 0) {
             hint.textContent = 'Nothing to do for this item right now.';
-        } else if (item.in_shop && unaffordable && !blockedTm) {
+        } else if (item.in_shop && unaffordable && !alreadyOwned) {
             const shortBy = (item.price || 0) - state.data.cash;
             hint.textContent = `Need ${formatMoney(shortBy)}¥ more to buy.`;
             hint.classList.add('error');
-        } else if (item.in_shop && !blockedTm) {
+        } else if (item.in_shop && !alreadyOwned) {
             const after = state.data.cash - (item.price || 0);
             hint.textContent = `Balance after buy: ${formatMoney(after)}¥`;
         }
     }
 
     function useLabelFor(item) {
-        if (item.name === 'fresh-start-mochi') return 'Reset EVs';
+        if (item.name.toLowerCase() === 'fresh-start-mochi') return 'Reset EVs';
+        if (item.name.toLowerCase() === 'shiny-charm') return 'Passive (Key Item)';
         switch (item.category) {
             case 'heal': return 'Use on Active Pokémon';
             case 'fossil': return 'Revive Fossil';
+            case 'escape': return 'Escape from Battle';
             case 'pokeball': return 'Throw at Wild Pokémon';
             case 'evolution': return 'Evolve a Pokémon';
             case 'ev': return 'Train Active Pokémon';
@@ -742,7 +756,8 @@
         // Evolution items and held items need a Pokémon target — open the
         // in-shell picker instead of calling useItem (which would trigger
         // the legacy QInputDialog in Python).
-        if (item.category === 'evolution' || item.category === 'other') {
+        if (item.name.toLowerCase() !== 'shiny-charm' &&
+            (item.category === 'evolution' || item.category === 'other')) {
             openPicker(item);
             return;
         }

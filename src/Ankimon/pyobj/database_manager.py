@@ -87,7 +87,9 @@ class CursorWrapper:
         try:
             getattr(self._cursor, method)(*args, **kwargs)
         except sqlite3.OperationalError as error:
-            self._conn_wrapper._drop_busy_implicit_transaction(was_in_transaction, error)
+            self._conn_wrapper._drop_busy_implicit_transaction(
+                was_in_transaction, error
+            )
             raise
         return self
 
@@ -539,6 +541,50 @@ def find_matching_captured(
     return None
 
 
+SHEDINJA_DEX_ID = 292
+
+# Bump when pokedex.json corrects a form's ability, to re-run the startup refresh.
+SPECIES_ABILITY_REFRESH = "1"
+
+
+def _ability_key(name: Any) -> str:
+    return "".join(c for c in str(name or "").lower() if c.isalnum())
+
+
+def required_species_ability(record: Dict[str, Any]) -> Optional[str]:
+    """The ability ``record`` must have, when it holds a different one; else None.
+
+    The form is resolved strictly by its saved id, and the saved name must name
+    that same form: search_pokedex's fall-back to a shorter, base-species name
+    would hand a form its base species' ability. Only a form with exactly one
+    listed ability has a required one.
+    """
+    from ..functions.pokedex_functions import _load_pokedex_cache, search_pokedex_by_id
+
+    key = search_pokedex_by_id(record.get("id"))
+    entry = _load_pokedex_cache().get(key) if isinstance(key, str) else None
+    if not isinstance(entry, dict) or _ability_key(record.get("name")) != key:
+        return None
+    abilities = [a for a in (entry.get("abilities") or {}).values() if a]
+    if len(abilities) != 1:
+        return None
+    if _ability_key(record.get("ability")) == _ability_key(abilities[0]):
+        return None
+    return abilities[0]
+
+
+def is_shedinja(pokemon_id=None, pokemon_name=None) -> bool:
+    """Return True if the species is Shedinja (#292), whose max HP is always 1."""
+    if pokemon_id is not None and not isinstance(pokemon_id, bool):
+        if isinstance(pokemon_id, int) and pokemon_id == SHEDINJA_DEX_ID:
+            return True
+        if isinstance(pokemon_id, str) and pokemon_id.strip() == str(SHEDINJA_DEX_ID):
+            return True
+    if isinstance(pokemon_name, str) and pokemon_name.strip().lower() == "shedinja":
+        return True
+    return False
+
+
 def canonicalize_pokemon_record(
     data: Dict[str, Any], *, allow_legacy_hp: bool = False
 ) -> Dict[str, Any]:
@@ -703,6 +749,9 @@ class AnkimonDB:
             base_stats.get("hp") if isinstance(base_stats, dict) else None
         )
         if base_hp is not None:
+            # legacy_species_id also reads a legacy ``species_id`` alias.
+            if is_shedinja(legacy_species_id(data), data.get("name")):
+                return 1
             ev_hp = max(0, cls._hp_integer(ev.get("hp")) or 0)
             iv_hp = cls._hp_integer(iv.get("hp"))
             if iv_hp is None:
@@ -1580,6 +1629,15 @@ class AnkimonDB:
             )
         """)
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS pending_mobile_moves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                individual_id TEXT NOT NULL,
+                pokemon_id TEXT NOT NULL,
+                move TEXT NOT NULL,
+                UNIQUE (individual_id, pokemon_id, move)
+            )
+        """)
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS mobile_battle_history (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp         INTEGER NOT NULL,
@@ -1674,6 +1732,59 @@ class AnkimonDB:
                 conn.commit()
         except Exception as e:
             self._log("error", f"Failed to run tier wiring on startup: {e}")
+
+        # Re-run whenever pokedex.json corrects a form's ability (bump the value).
+        try:
+            cursor.execute(
+                "SELECT value FROM metadata WHERE key = 'species_ability_refresh'"
+            )
+            marker = cursor.fetchone()
+            if marker is None or marker[0] != SPECIES_ABILITY_REFRESH:
+                self._refresh_species_abilities()
+                cursor.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) "
+                    "VALUES ('species_ability_refresh', ?)",
+                    (SPECIES_ABILITY_REFRESH,),
+                )
+                conn.commit()
+        except Exception as e:
+            self._log("error", f"Failed to refresh species abilities on startup: {e}")
+
+    def _refresh_species_abilities(self):
+        """Give each stored Pokemon the ability its form must have (#1145).
+
+        A Pokemon keeps the ability it was caught with, so correcting a form's
+        ability in pokedex.json (#1134 fixed 36 Megas) never reached the ones
+        already caught: a Mega Dragonite stayed on Inner Focus. Only a form with
+        exactly one possible ability is touched, so no legitimate choice between
+        abilities is ever overwritten.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT individual_id, data FROM captured_pokemon")
+        rows = cursor.fetchall()
+
+        updates = []
+        for ind_id, obfuscated_data in rows:
+            pokemon_data = self._deobfuscate(obfuscated_data)
+            if not isinstance(pokemon_data, dict):
+                continue
+            ability = required_species_ability(pokemon_data)
+            if ability is None:
+                continue
+            pokemon_data["ability"] = ability
+            updates.append((self._obfuscate(pokemon_data), ind_id))
+
+        if updates:
+            self._log(
+                "info",
+                f"Correcting the ability of {len(updates)} stored pokemon records...",
+            )
+            cursor.executemany(
+                "UPDATE captured_pokemon SET data = ? WHERE individual_id = ?", updates
+            )
+            conn.commit()
+            self._clear_reviewer_ownership_cache()
 
     def _normalize_pokemon_tiers(self):
         """Rewire every stored record's `tier` to the canonical tier tables.
@@ -1934,10 +2045,9 @@ class AnkimonDB:
                     pokemon = self._canonicalize_pokemon_hp(pokemon)
                 # individual_id is TEXT in the schema, but legacy records can
                 # hold it as a number inside their JSON.
-                if (
-                    not isinstance(pokemon, dict)
-                    or str(pokemon.get("individual_id")) != str(individual_id)
-                ):
+                if not isinstance(pokemon, dict) or str(
+                    pokemon.get("individual_id")
+                ) != str(individual_id):
                     pokemon = None
                 yield pokemon
                 if pokemon is not None:
@@ -2254,6 +2364,14 @@ class AnkimonDB:
             if pokemon:
                 results.append(pokemon)
         return results
+
+    def owns_pokemon_id(self, pokedex_id: int) -> bool:
+        """Check the exact species/form in the current collection via its index."""
+        cursor = self.execute(
+            "SELECT 1 FROM captured_pokemon WHERE pokedex_id = ? LIMIT 1",
+            (pokedex_id,),
+        )
+        return cursor.fetchone() is not None
 
     def get_all_pokemon_ids(self) -> set:
         """Returns a set of all captured pokemon's pokedex IDs using the virtual index."""
@@ -3000,6 +3118,7 @@ class AnkimonDB:
         *,
         expected_pokemon_data: Optional[Dict[str, Any]] = None,
         expected_db_identity: Optional[tuple] = None,
+        return_held_item: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Spend one item and update the existing main Pokemon atomically.
 
@@ -3010,6 +3129,7 @@ class AnkimonDB:
         cannot recreate a deleted Pokemon or switch the main selection.
         When supplied, the expected persisted record must still match after
         acquiring the writer lock; a concurrent reward/edit is never overwritten.
+        A held-item swap also returns the old item to the bag in this transaction.
         """
         if not isinstance(item_name, str) or not item_name:
             return False
@@ -3030,7 +3150,10 @@ class AnkimonDB:
         with self.lease_connection() as conn:
             # A confirmed item action can outlive a save switch or restore.
             # The lease pins this generation through the inventory and Pokémon writes.
-            if expected_db_identity is not None and self.identity_token() != expected_db_identity:
+            if (
+                expected_db_identity is not None
+                and self.identity_token() != expected_db_identity
+            ):
                 return False
             if conn.in_transaction or conn._disable_commit:
                 self._log(
@@ -3063,6 +3186,15 @@ class AnkimonDB:
                     ):
                         conn.rollback()
                         return False
+                    if return_held_item is not None and (
+                        not current_data.get("held_item")
+                        or current_data["held_item"]
+                        != return_held_item.get("item_name")
+                        or pokemon_data.get("held_item") != item_name
+                        or current_data["held_item"] == item_name
+                    ):
+                        conn.rollback()
+                        return False
                     cursor.execute(
                         "UPDATE items SET quantity = quantity - 1 "
                         "WHERE item_name = ? AND quantity >= 1",
@@ -3075,6 +3207,8 @@ class AnkimonDB:
                         "DELETE FROM items WHERE item_name = ? AND quantity = 0",
                         (item_name,),
                     )
+                    if return_held_item is not None:
+                        self._restore_item_units(cursor, return_held_item, 1)
                     cursor.execute(
                         "UPDATE captured_pokemon SET data = ? "
                         "WHERE individual_id = ? AND is_main = 1",
@@ -3095,6 +3229,25 @@ class AnkimonDB:
                 raise
         return True
 
+    def _restore_item_units(self, cursor, item, count):
+        """Return units under the caller's writer lock, preserving existing metadata."""
+        cursor.execute(
+            "UPDATE items SET quantity = quantity + ? WHERE item_name = ?",
+            (count, item["item_name"]),
+        )
+        if cursor.rowcount == 0:
+            self.save_item(
+                item.get("id"),
+                item["item_name"],
+                count,
+                extra_data=item.get("extra_data"),
+                category_id=item.get("category_id"),
+                cost=item.get("cost"),
+                fling_power=item.get("fling_power"),
+                fling_effect_id=item.get("fling_effect_id"),
+                commit=False,
+            )
+
     def refund_item(self, item: Dict[str, Any], count: int = 1) -> None:
         """Return spent units, retaining metadata if consumption deleted the row.
 
@@ -3107,22 +3260,7 @@ class AnkimonDB:
         conn = self._get_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE items SET quantity = quantity + ? WHERE item_name = ?",
-                    (count, item["item_name"]),
-                )
-                if cursor.rowcount == 0:
-                    self.save_item(
-                        item.get("id"),
-                        item["item_name"],
-                        count,
-                        extra_data=item.get("extra_data"),
-                        category_id=item.get("category_id"),
-                        cost=item.get("cost"),
-                        fling_power=item.get("fling_power"),
-                        fling_effect_id=item.get("fling_effect_id"),
-                        commit=False,
-                    )
+                self._restore_item_units(cursor, item, count)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -3915,6 +4053,73 @@ class AnkimonDB:
                 inserted += cursor.rowcount
         return inserted
 
+    def queue_mobile_moves(self, pokemon, moves):
+        """Join the reward transaction so a level and its choices commit together."""
+        self._get_connection().executemany(
+            """INSERT INTO pending_mobile_moves (individual_id, pokemon_id, move)
+               VALUES (?, ?, ?) ON CONFLICT (individual_id, pokemon_id, move) DO NOTHING""",
+            [(pokemon["individual_id"], str(pokemon["id"]), move) for move in moves],
+        )
+
+    @contextlib.contextmanager
+    def mobile_move_connection(self):
+        """Bound GUI reads and writes in case a paused replay holds the save."""
+        with self.lease_connection() as conn:
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            try:
+                conn.execute(f"PRAGMA busy_timeout={min(timeout, 100)}")
+                yield conn
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
+
+    def has_pending_mobile_moves(self):
+        """Avoid scheduling an idle callback for a replay with no choices."""
+        with self.mobile_move_connection() as conn:
+            return (
+                conn.execute("SELECT 1 FROM pending_mobile_moves LIMIT 1").fetchone()
+                is not None
+            )
+
+    def get_pending_mobile_moves(self):
+        """Return a snapshot in level-up order, without holding a cursor over a dialog."""
+        with self.mobile_move_connection() as conn:
+            return conn.execute(
+                "SELECT id, individual_id, pokemon_id, move FROM pending_mobile_moves ORDER BY id"
+            ).fetchall()
+
+    def settle_mobile_moves(self, rows, pokemon, attacks, *, expected_db_identity):
+        """Consume exactly the offered choices together with any moveset change.
+
+        None for attacks means the offers were declined or no longer apply.
+        A stale moveset returns False and leaves the offers for another pass.
+        """
+        from ..functions.mobile_undo import include_move_choice
+
+        with self.mobile_move_connection() as conn:
+            if (
+                self.identity_token() != expected_db_identity
+                or conn.in_transaction
+                or conn._disable_commit
+            ):
+                return False
+            with conn, include_move_choice(conn, rows):
+                if attacks is not None:
+                    updated = self.update_pokemon_attacks(
+                        rows[0]["individual_id"],
+                        pokemon,
+                        attacks,
+                        expected_db_identity=expected_db_identity,
+                    )
+                    if updated is None:
+                        return False
+                deleted = conn.executemany(
+                    "DELETE FROM pending_mobile_moves WHERE id = ?",
+                    [(row["id"],) for row in rows],
+                )
+                if deleted.rowcount != len(rows):
+                    raise RuntimeError("Pending mobile moves changed during selection")
+        return True
+
     def get_pending_mobile_count(self) -> int:
         return self.execute(
             "SELECT COUNT(*) FROM pending_mobile_battles WHERE resolved = 0"
@@ -3951,10 +4156,12 @@ class AnkimonDB:
         revlog_id = row[0] if row else None
 
         with self._get_connection():
-            self._get_connection().execute(
-                "UPDATE pending_mobile_battles SET resolved=1, resolved_at=? WHERE id=?",
+            updated = self._get_connection().execute(
+                "UPDATE pending_mobile_battles SET resolved=1, resolved_at=? WHERE id=? AND resolved=0",
                 (now, queue_id),
             )
+            if updated.rowcount != 1:
+                raise ValueError("This mobile review is no longer pending.")
 
         if revlog_id:
             if self._deferred_mirror_revlog_ids is not None:
@@ -4106,8 +4313,17 @@ class AnkimonDB:
         else:
             return
 
-        other_path = user_path / other_name
+        other_path = self.db_path.with_name(other_name)
         if not other_path.is_file():
+            return
+
+        # Paired games each own their review ledger. A best-effort mirror
+        # cannot validate the other game's media or participate in its undo.
+        from ..save_sync import pairing_path
+
+        if any(
+            os.path.lexists(pairing_path(path)) for path in (self.db_path, other_path)
+        ):
             return
 
         try:

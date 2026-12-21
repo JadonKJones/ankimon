@@ -17,7 +17,6 @@ import base64
 import hashlib
 from pathlib import Path
 from copy import copy
-from datetime import datetime
 import requests
 from aqt import QDialog, QVBoxLayout, QWebEngineView, QWebEnginePage, mw
 from aqt.qt import Qt, QUrl, QFrame, QWebEngineProfile
@@ -117,8 +116,10 @@ from ..functions.pokedex_functions import (
 )
 from ..business import calculate_cp_from_dict
 from ..functions.hp_recovery import heal_item_summary
+from ..functions.item_usage import is_berry_or_gem, is_unavailable_consumable
 from ..ankimon_profile_web.profile_data import ProfileData
 from ..services import services
+from ..study_day import study_day_key
 from ..events import events
 from .channel_policy import register_screen_bridges
 
@@ -322,11 +323,27 @@ class SettingsBridge(QObject):
         explicit_overrides = None
         if isinstance(payload, dict) and isinstance(payload.get("values"), dict):
             explicit_overrides = set(payload.get("explicit_hud_overrides") or ())
-            explicit_overrides.update(
-                payload.get("explicit_gif_overrides") or ()
-            )
+            explicit_overrides.update(payload.get("explicit_gif_overrides") or ())
             payload = payload["values"]
         return self._w.handle_save_settings(payload, explicit_overrides)
+
+    @pyqtSlot(str, result=bool)
+    def openExternalLink(self, url):
+        """Open a validated https link in the user's default browser.
+
+        QWebEngine pages must not navigate away from the settings screen for
+        outbound links, so the page routes them through here instead.
+        """
+        target = QUrl(url)
+        if (
+            not target.isValid()
+            or target.scheme().lower() != "https"
+            or not target.host()
+            or target.userName()
+            or target.password()
+        ):
+            return False
+        return bool(QDesktopServices.openUrl(target))
 
     @pyqtSlot(str, result="QVariant")
     def searchPokemon(self, query):
@@ -404,6 +421,12 @@ class ItemsBridge(QObject):
         self._w.load_screen(SCREEN_ANKIDEX)
 
 
+def _mobile_review_day():
+    from ..functions.mobile_sync import capture_mobile_review_day
+
+    return capture_mobile_review_day(services.db, services.tracker)
+
+
 class MobileBridge(QObject):
     """Mobile reviews screen — data and actions."""
 
@@ -430,6 +453,7 @@ class MobileBridge(QObject):
         Returns all data needed to render State 1 or State 2.
         Called by mobile.js on page load and after actions.
         """
+        request = self._estimate_request = object()
         try:
             db = services.db
             # Language code (jp / sp / es_latam / en / ...) so the mobile battle
@@ -448,7 +472,18 @@ class MobileBridge(QObject):
             pending_count = sum(r[1] for r in rows)
 
             # Read settings for cards_per_round
-            from ..functions import mobile_sync
+            from ..functions import mobile_sync, mobile_undo
+
+            handoff = {"undo": mobile_undo.latest(db)}
+            try:
+                permission = mobile_sync.mobile_permission(db)
+                handoff["paired"] = permission.scan is not None
+            except Exception as error:
+                handoff["hold"] = str(error)
+                sync = getattr(services, "_save_sync", None)
+                handoff["compare"] = bool(
+                    sync and sync.mobile_compare == sync.scan_number
+                )
 
             settings_obj = services.settings
             cards_per_round, _ = mobile_sync._parse_cards_per_round(settings_obj)
@@ -470,6 +505,7 @@ class MobileBridge(QObject):
 
             if pending_count == 0:
                 return {
+                    **handoff,
                     "pending_count": 0,
                     "cap": 10000,
                     "battle_count": 0,
@@ -491,7 +527,7 @@ class MobileBridge(QObject):
                 0: "Manual (Auto-Resolve)",
                 1: "Auto-Catch",
                 2: "Auto-Defeat",
-                3: "Catch Uncollected",
+                3: "Catch new Ankidex entries",
             }
             auto_battle_val = 0
             try:
@@ -499,6 +535,11 @@ class MobileBridge(QObject):
             except Exception:
                 pass
             auto_battle_mode = auto_battle_mode_names.get(auto_battle_val, "Manual")
+            if auto_battle_val == 3:
+                from ..functions.encounter_functions import auto_catch_uses_collection
+
+                if auto_catch_uses_collection(settings_obj):
+                    auto_battle_mode = "Catch missing from PC"
 
             rare_catch_active = False
             if settings_obj is not None:
@@ -506,7 +547,8 @@ class MobileBridge(QObject):
                     settings_obj.get("battle.auto_catch_legendary", True)
                     or settings_obj.get("battle.auto_catch_mythical", True)
                     or settings_obj.get("battle.auto_catch_ultra", True)
-                    or settings_obj.get("battle.auto_catch_starter", True)
+                    # Starter is event-exclusive and cannot be toggled off in the
+                    # settings UI, so it must not keep this status stuck ON.
                     or settings_obj.get("battle.auto_catch_mega", True)
                     or settings_obj.get("battle.auto_catch_gmax", True)
                     or settings_obj.get("battle.auto_catch_paradox", True)
@@ -564,87 +606,48 @@ class MobileBridge(QObject):
                 "simulated_reviews": 0,
                 "cash": 0,
             }
-            if pending_count > 0:
+            if pending_count > 0 and "hold" not in handoff:
                 estimates_loading = True
-                # Read Anki's scheduler before the collection-free worker runs.
-                day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+                review_day = _mobile_review_day()
 
                 def run_sim(col):
-                    reviews_rows_thread = db.execute(
-                        """SELECT id, revlog_id, card_id, ease, review_time, review_type, queued_at
-                           FROM pending_mobile_battles
-                           WHERE resolved = 0
-                           ORDER BY id ASC LIMIT 105"""
-                    ).fetchall()
-                    reviews_list_thread = [
-                        {
-                            "id": r[0],
-                            "revlog_id": r[1],
-                            "card_id": r[2],
-                            "ease": r[3],
-                            "review_time": r[4],
-                            "review_type": r[5],
-                            "queued_at": r[6],
-                        }
-                        for r in reviews_rows_thread
-                    ]
-                    if pending_count > len(reviews_list_thread):
-                        reviews_list_thread.extend(
-                            [{"ease": 3}] * (pending_count - len(reviews_list_thread))
+                    # Read the queue once, under the same lock as a replay.
+                    try:
+                        result = mobile_sync.simulate_pending_mobile_battles(
+                            None,
+                            main_pokemon,
+                            settings_obj,
+                            trainer_card,
+                            ankimon_tracker_obj,
+                            ankimon_db=db,
+                            review_day=review_day,
                         )
-
-                    from ..functions.mobile_sync import simulate_pending_mobile_battles
-
-                    return simulate_pending_mobile_battles(
-                        reviews_list_thread,
-                        main_pokemon,
-                        settings_obj,
-                        trainer_card,
-                        ankimon_tracker_obj,
-                        ankimon_db=db,
-                        day_cutoff=day_cutoff,
-                    )
-
-                def on_sim_success(sim_res):
-                    res_est = {
-                        "xp": sim_res["xp"],
-                        "encounters": sim_res["encounters"],
-                        "catches": sim_res.get("catches_count", len(sim_res["caught"])),
-                        "caught_list": sim_res["caught"],
-                        "is_truncated": sim_res.get("is_truncated", False),
-                        "total_reviews": sim_res.get("total_reviews", 0),
-                        "simulated_reviews": sim_res.get("simulated_reviews", 0),
-                        "cash": sim_res.get("cash", 0),
+                    except (ValueError, RuntimeError) as error:
+                        return {"error": str(error)}
+                    return {
+                        "xp": result["xp"],
+                        "encounters": result["encounters"],
+                        "catches": result["catches_count"],
+                        "caught_list": result["caught"],
+                        "is_truncated": result["is_truncated"],
+                        "total_reviews": result["total_reviews"],
+                        "simulated_reviews": result["simulated_reviews"],
+                        "cash": result["cash"],
                     }
-                    js = f"if (window.updateMobileEstimates) {{ window.updateMobileEstimates({json.dumps(res_est)}); }}"
-                    self._w.webview_mobile.page().runJavaScript(js)
 
-                # Test seam: under the suite aqt.operations is stubbed with a
-                # no-op MagicMock, so QueryOp never delivers a result. Run the
-                # simulation synchronously there and return the estimates inline;
-                # production dispatches off-thread and pushes results via JS.
-                if "PYTEST_CURRENT_TEST" in os.environ:
-                    sim_res = run_sim(None)
-                    estimates = {
-                        "xp": sim_res["xp"],
-                        "encounters": sim_res["encounters"],
-                        "catches": sim_res.get("catches_count", len(sim_res["caught"])),
-                        "caught_list": sim_res["caught"],
-                        "is_truncated": sim_res.get("is_truncated", False),
-                        "total_reviews": sim_res.get("total_reviews", 0),
-                        "simulated_reviews": sim_res.get("simulated_reviews", 0),
-                        "cash": sim_res.get("cash", 0),
-                    }
-                    estimates_loading = False
-                    battle_count = estimates["encounters"]
-                else:
-                    from aqt.operations import QueryOp
+                def on_sim_success(result):
+                    # Anki Sync, an Undo or another action may have replaced the queue.
+                    if self._estimate_request is request:
+                        self._push_to_mobile_view("updateMobileEstimates", result)
 
-                    QueryOp(
-                        parent=self._w, op=run_sim, success=on_sim_success
-                    ).without_collection().run_in_background()
+                from aqt.operations import QueryOp
+
+                QueryOp(
+                    parent=self._w, op=run_sim, success=on_sim_success
+                ).without_collection().run_in_background()
 
             return {
+                **handoff,
                 "pending_count": pending_count,
                 "pending_count_at_start": pending_count,
                 "cards_per_round": cards_per_round,
@@ -690,9 +693,18 @@ class MobileBridge(QObject):
     def clearMobileHistory(self) -> bool:
         """Clears mobile battle history."""
         try:
+            from ..functions.mobile_sync import mobile_permission
+
+            mobile_permission(services.db)
             return services.db.clear_mobile_history()
         except Exception as e:
             return False
+
+    @pyqtSlot()
+    def compareMobileSaves(self):
+        sync = getattr(services, "_save_sync", None)
+        if sync and sync.mobile_compare == sync.scan_number:
+            sync.scan(manual=True)
 
     @pyqtSlot(result="QVariant")
     def dismissAll(self) -> dict:
@@ -701,26 +713,51 @@ class MobileBridge(QObject):
         This is the escape hatch for users who don't want to replay.
         """
         try:
-            db = services.db
-            count_before = db.get_pending_mobile_count()
-            with db._get_connection() as conn:
-                conn.execute(
-                    "UPDATE pending_mobile_battles SET resolved=1, resolved_at=? WHERE resolved=0",
-                    (int(time.time() * 1000),),
-                )
+            from ..functions.mobile_sync import dismiss_mobile_reviews
             from ..menu_buttons import update_mobile_badge
 
+            count_before = dismiss_mobile_reviews(services.db)
+            self._current_pending_outcome = None
             update_mobile_badge(0)
             return {"dismissed": count_before, "success": True}
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    @pyqtSlot(str, result="QVariant")
+    def undoMobileAction(self, action_id: str) -> dict:
+        """Confirm outside the transaction and recheck the exact game afterwards."""
+        from ..functions import mobile_undo, mobile_sync
+
+        try:
+            db = services.db
+            permission = mobile_sync.mobile_permission(db)
+            action = mobile_undo.latest(db)
+            if not action or action["id"] != action_id:
+                raise ValueError("The last action changed. Refresh and try again.")
+            count = action["reviews"]
+            reviews = f"{count} review" + ("" if count == 1 else "s")
+            text = f"Return {reviews} to the pending list?"
+            if action["kind"] != "dismiss":
+                text += " This removes the rewards, catches and battle history from this action."
+            text += "\n\nYour Anki reviews and scheduling stay unchanged."
+            if permission.scan is not None:
+                text += " Sync this change before playing on the other computer."
+            if services.ui.choose_sync("Undo last mobile action?", text, ["Undo"]) != 0:
+                return {"cancelled": True}
+            if services.db is not db or permission != mobile_sync.mobile_permission(db):
+                raise ValueError("The game changed. Refresh and try again.")
+            restored = mobile_undo.undo(db, action_id)
+            self._current_pending_outcome = None
+            return {"success": True, "restored": restored}
+        except Exception as error:
+            return {"success": False, "error": str(error)}
 
     def _run_resolve_all(self, limit=None):
         # Lazy import: mobile_sync is a later unit; callers translate its
         # absence into a benign error payload instead of crashing the shell.
         from ..functions.mobile_sync import resolve_all
 
-        day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+        review_day = _mobile_review_day()
         return resolve_all(
             db=services.db,
             settings_obj=services.settings,
@@ -728,16 +765,13 @@ class MobileBridge(QObject):
             trainer_card=services.trainer_card,
             main_pokemon=services.main_pokemon,
             logger=services.logger,
-            day_cutoff=day_cutoff,
+            review_day=review_day,
             limit=limit,
         )
 
     @pyqtSlot(result="QVariant")
     def resolveAll(self) -> dict:
-        """
-        Runs the deterministic auto-resolve for all pending reviews, applying the exact same
-        encounters and outcomes simulated in the preview.
-        """
+        """Resolve pending reviews using current state, which may have changed since the preview."""
         try:
             return self._run_resolve_all()
         except Exception as e:
@@ -764,12 +798,17 @@ class MobileBridge(QObject):
     @pyqtSlot()
     def startBulkResolve(self):
         """Starts bulk auto-resolve in a background thread."""
-        # Count safely — the mobile DB layer may not be present (mobile is a
-        # later unit); default to 0 rather than raising out of the slot.
+        if not getattr(self, "_bulk_progress", {}).get("done", True):
+            return
         try:
-            total = services.db.get_pending_mobile_count()
-        except Exception:
-            total = 0
+            from ..functions.mobile_sync import mobile_permission, resolve_all
+
+            db = services.db
+            expected = mobile_permission(db)
+            total = db.get_pending_mobile_count()
+        except Exception as error:
+            self._bulk_progress = {"done": True, "error": str(error)}
+            return
         self._bulk_progress = {
             "processed": 0,
             "total": total,
@@ -787,16 +826,10 @@ class MobileBridge(QObject):
         self._bulk_refreshed = False
         self._bulk_last_yield = 0.0  # GIL-yield throttle clock (Bug 2)
 
-        # Read the scheduler's day cutoff on the main GUI thread — mw.col.sched
-        # must not be touched from the worker thread. Matches resolveAll /
-        # resolveChunk / resolveNext, which all precompute it before dispatching.
-        day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+        review_day = _mobile_review_day()
 
         def bg_resolve():
             try:
-                # Lazy import: absent mobile_sync surfaces as a benign progress
-                # error (done=True) instead of crashing the worker thread.
-                from ..functions.mobile_sync import resolve_all
 
                 def progress_cb(status, total=None):
                     if isinstance(status, dict):
@@ -832,14 +865,17 @@ class MobileBridge(QObject):
                         return False
                     return True
 
+                if services.db is not db:
+                    raise ValueError("The game changed. Refresh and try again.")
                 res = resolve_all(
-                    db=services.db,
+                    db=db,
+                    expected=expected,
                     settings_obj=services.settings,
                     tracker=services.tracker,
                     trainer_card=services.trainer_card,
                     main_pokemon=services.main_pokemon,
                     logger=services.logger,
-                    day_cutoff=day_cutoff,
+                    review_day=review_day,
                     limit=None,
                     progress_callback=progress_cb,
                 )
@@ -867,7 +903,7 @@ class MobileBridge(QObject):
                     logger.log(
                         "error", f"bg_resolve failed: {e}\n{traceback.format_exc()}"
                     )
-                self._bulk_progress["error"] = f"{str(e)}\n{traceback.format_exc()}"
+                self._bulk_progress["error"] = str(e)
             finally:
                 self._bulk_progress["done"] = True
 
@@ -942,7 +978,7 @@ class MobileBridge(QObject):
             tracker = services.tracker
             trainer_card = services.trainer_card
             main_pokemon = services.main_pokemon
-            day_cutoff = mw.col.sched.day_cutoff if (mw and mw.col) else 0
+            review_day = _mobile_review_day()
 
             # Test seam: under the suite aqt.operations is stubbed with a no-op
             # MagicMock, so QueryOp never delivers a result. Resolve synchronously
@@ -957,7 +993,7 @@ class MobileBridge(QObject):
                     trainer_card=trainer_card,
                     main_pokemon=main_pokemon,
                     logger=services.logger,
-                    day_cutoff=day_cutoff,
+                    review_day=review_day,
                 )
                 if isinstance(res, dict) and "current_pending_outcome" in res:
                     outcome = res["current_pending_outcome"]
@@ -976,16 +1012,19 @@ class MobileBridge(QObject):
                 from aqt.operations import QueryOp
 
                 def run_sim(col):
-                    return resolve_next(
-                        companion_id=companion_id,
-                        db=db,
-                        settings_obj=settings_obj,
-                        tracker=tracker,
-                        trainer_card=trainer_card,
-                        main_pokemon=main_pokemon,
-                        logger=services.logger,
-                        day_cutoff=day_cutoff,
-                    )
+                    try:
+                        return resolve_next(
+                            companion_id=companion_id,
+                            db=db,
+                            settings_obj=settings_obj,
+                            tracker=tracker,
+                            trainer_card=trainer_card,
+                            main_pokemon=main_pokemon,
+                            logger=services.logger,
+                            review_day=review_day,
+                        )
+                    except (ValueError, RuntimeError) as error:
+                        return {"error": str(error)}
 
                 def on_sim_success(sim_res):
                     if (
@@ -1091,6 +1130,9 @@ class MobileBridge(QObject):
     def toggleMobileCompanion(self, individual_id: str) -> dict:
         """Toggle a team member in/out of mobile.inactive_companions. Returns updated inactive list."""
         try:
+            from ..functions.mobile_sync import mobile_permission
+
+            mobile_permission(services.db)
             settings_obj = services.settings
             inactive = settings_obj.get("mobile.inactive_companions", [])
             if not isinstance(inactive, list):
@@ -1119,8 +1161,7 @@ class MobileBridge(QObject):
             )
             sprite_format = (
                 "gif"
-                if not settings_obj
-                or settings_obj.get("gui.gif_in_collection", True)
+                if not settings_obj or settings_obj.get("gui.gif_in_collection", True)
                 else "png"
             )
             from ..functions.sprite_functions import get_relative_sprite_path
@@ -1350,17 +1391,17 @@ class BackupBridge(QObject):
                         "pending": (
                             "This save is prepared for installation at the next full "
                             "Anki restart. The current session continues using its "
-                            "active save until then. Use Ankimon → Game → Cancel "
+                            "active save until then. Use Ankimon → Saves & Backups → Cancel "
                             "Pending Save Import to cancel it."
                         ),
                         "installed": (
                             "This save import has already installed. Only its leftover "
-                            "record remains; use Ankimon → Game → Cancel Pending Save "
+                            "record remains; use Ankimon → Saves & Backups → Cancel Pending Save "
                             "Import to clear it. It will not install again."
                         ),
                         "unknown": (
                             "Ankimon could not determine whether this save import has "
-                            "installed. Use Ankimon → Game → Cancel Pending Save Import "
+                            "installed. Use Ankimon → Saves & Backups → Cancel Pending Save Import "
                             "before choosing another save."
                         ),
                         "cancelled": (
@@ -2249,8 +2290,7 @@ class AnkimonItemsWeb(QDialog):
             self.webview_history.page().runJavaScript(js)
 
     def get_profile_payload(self):
-        """Profile data + a one-shot UI action ('sprite' opens the picker,
-        'badges' scrolls to the badge case), set by the menu entry points."""
+        """Profile data and the requested menu destination (card, sprite or badges)."""
         data = self.profile_data.get_profile_data()
         data["action"] = self._consume_profile_action()
         return data
@@ -2529,14 +2569,18 @@ class AnkimonItemsWeb(QDialog):
                 "items": [],
             }
 
-        # Today's stock (cached by PokemonShopManager.get_daily_items)
-        raw_items = sm.get_daily_items() or []
-        raw_tms = sm.get_daily_tms() or []
+        # Use one day for the entire inventory, even across a rollover.
+        today = study_day_key()
+        raw_items = sm.get_daily_items(today) or []
+        raw_tms = sm.get_daily_tms(today) or []
         sm.todays_daily_items = raw_items
         sm.todays_daily_tms = raw_tms
 
         shop_index = {}
         for entry in raw_items:
+            # Stock cached before the restriction can still contain gems.
+            if is_berry_or_gem(entry["name"]):
+                continue
             shop_index[entry["name"]] = {
                 "price": int(self._lookup_price(entry["name"]) or 0),
                 "is_tm": False,
@@ -2621,14 +2665,14 @@ class AnkimonItemsWeb(QDialog):
         return {
             "cash": int(sm.get_callback("trainer.cash") or 0),
             "reroll_cost": int(sm.daily_items_reroll_cost or 0),
-            "skip_reroll_confirm": self._get_skip_reroll_today(),
+            "skip_reroll_confirm": self._get_skip_reroll_today(today),
             "items": items,
             # pokemon_choices intentionally NOT included — for players with
             # 10k+ captures the payload is multiple MB. JS lazy-fetches via
             # bridge.getPokemonChoices() on first picker open + caches.
         }
 
-    def _get_skip_reroll_today(self):
+    def _get_skip_reroll_today(self, today=None):
         # Stored as {"date": "YYYY-MM-DD", "skip": bool}. Treated as False
         # whenever the date doesn't match today, which gives the "reset every
         # day" behavior without needing a separate cleanup pass.
@@ -2638,7 +2682,7 @@ class AnkimonItemsWeb(QDialog):
             return False
         if not isinstance(data, dict):
             return False
-        if data.get("date") != datetime.now().strftime("%Y-%m-%d"):
+        if data.get("date") != (today or study_day_key()):
             return False
         return bool(data.get("skip"))
 
@@ -2646,7 +2690,7 @@ class AnkimonItemsWeb(QDialog):
         try:
             services.db.set_user_data(
                 "shop_skip_reroll_confirm",
-                {"date": datetime.now().strftime("%Y-%m-%d"), "skip": bool(skip)},
+                {"date": study_day_key(), "skip": bool(skip)},
             )
         except Exception as e:
             return {"ok": False, "message": str(e)}
@@ -2715,12 +2759,22 @@ class AnkimonItemsWeb(QDialog):
             entry["image_url"] = QUrl.fromLocalFile(
                 str(get_item_sprite_path(name))
             ).toString()
+            if is_unavailable_consumable(name):
+                entry["use_disabled"] = True
+                entry["unavailable_label"] = services.translator.translate(
+                    "battle_item_unavailable"
+                )
+                entry["description"] = services.translator.translate(
+                    "item_effect_unavailable"
+                )
+                return entry
             entry["description"] = _item_desc(
-                name, self._lookup_description(name) or f"A useful item: {ui_name}"
+                name,
+                self._lookup_description(name.lower()) or f"A useful item: {ui_name}",
             )
             # The flavor text quotes the classic flat amount; healing items
             # scale with max HP here.
-            heal_summary = heal_item_summary(name)
+            heal_summary = heal_item_summary(name.lower())
             if heal_summary:
                 entry["description"] = f"{entry['description']} {heal_summary}".strip()
 
@@ -2774,12 +2828,17 @@ class AnkimonItemsWeb(QDialog):
         """Bucket items into the same groups the legacy bag exposed."""
         if is_tm:
             return "tm"
+        # Only fold the lookup. The serialized name identifies the SQLite row.
+        name = name.lower()
         bag = self.item_window
         if bag is not None:
             if name in getattr(bag, "hp_heal_items", {}):
                 return "heal"
             if name in getattr(bag, "fossil_pokemon", {}):
                 return "fossil"
+            # Smoke Ball is also in pokeball_chances. Match dispatch_use.
+            if name in getattr(bag, "escape_items", {}):
+                return "escape"
             if name in getattr(bag, "pokeball_chances", {}):
                 return "pokeball"
             if name in getattr(bag, "evolution_items", set()):
@@ -2873,7 +2932,9 @@ class AnkimonItemsWeb(QDialog):
         price = int(item.get("price") or 0)
         cash = int(self.shop_manager.get_callback("trainer.cash") or 0)
 
-        if is_tm and item.get("owned_quantity", 0) > 0:
+        if (is_tm or item_name.lower() == "shiny-charm") and item.get(
+            "owned_quantity", 0
+        ) > 0:
             return {"ok": False, "message": f"{ui_name} is already owned."}
         if cash < price:
             return {"ok": False, "message": "Not enough money."}
@@ -2916,7 +2977,7 @@ class AnkimonItemsWeb(QDialog):
                 {
                     "items": new_items,
                     "technical_machines": new_tms,
-                    "date": datetime.now().strftime("%Y-%m-%d"),
+                    "date": study_day_key(),
                 },
             )
             sm.todays_daily_items = new_items
@@ -2933,6 +2994,11 @@ class AnkimonItemsWeb(QDialog):
             return {"ok": False, "message": "Item not found in your bag."}
         if (item.get("owned_quantity") or 0) <= 0:
             return {"ok": False, "message": "You don't own that item."}
+        if item_name.lower() == "shiny-charm":
+            return {
+                "ok": False,
+                "message": "The Shiny Charm works automatically in your bag.",
+            }
         if self.item_window is None:
             return {"ok": False, "message": "Item bag service unavailable."}
         item_type = item.get("item_type") or ("TM" if item.get("is_tm") else None)
@@ -3001,13 +3067,8 @@ class AnkimonItemsWeb(QDialog):
             search_pokedex_by_id,
         )
 
-        # Pre-fetch the region setting to avoid repeated lookups
-        active_region = None
         lang = 9
         if services.settings:
-            active_region = services.settings.get("misc.active_region")
-            if active_region:
-                active_region = active_region.strip()
             try:
                 lang = int(services.settings.get("misc.language", 9))
             except (TypeError, ValueError):
@@ -3150,53 +3211,11 @@ class AnkimonItemsWeb(QDialog):
                                     .replace("'", "")
                                 )
                                 if required_item == normalized_item_name:
-                                    target_region = target_data.get("evoRegion")
-
-                                    if target_region:
-                                        if (
-                                            active_region
-                                            and active_region.lower()
-                                            == target_region.lower()
-                                        ):
-                                            entry["e"] = 1
-                                            break
-                                    else:
-                                        # Standard form is only allowed if there is no regional sibling for this region/method
-                                        has_matching_regional_sibling = False
-                                        for sibling_name in evo_list:
-                                            sib_norm = (
-                                                sibling_name.lower()
-                                                .replace(" ", "")
-                                                .replace("-", "")
-                                                .replace("'", "")
-                                                .replace(".", "")
-                                                .replace(":", "")
-                                            )
-                                            sib_data = pokedex_data.get(
-                                                sib_norm
-                                            ) or pokedex_data.get(sibling_name.lower())
-                                            if (
-                                                sib_data
-                                                and sib_data.get("evoRegion")
-                                                and active_region
-                                                and sib_data.get("evoRegion").lower()
-                                                == active_region.lower()
-                                            ):
-                                                if (
-                                                    sib_data.get("evoType")
-                                                    == target_data.get("evoType")
-                                                    and (
-                                                        sib_data.get("evoItem") or ""
-                                                    ).lower()
-                                                    == (
-                                                        target_data.get("evoItem") or ""
-                                                    ).lower()
-                                                ):
-                                                    has_matching_regional_sibling = True
-                                                    break
-                                        if not has_matching_regional_sibling:
-                                            entry["e"] = 1
-                                            break
+                                    # Region ranks targets in check_evolution_by_item.
+                                    # It never disqualifies the source Pokémon, even
+                                    # for a target tagged Hisui like Kleavor (#1005).
+                                    entry["e"] = 1
+                                    break
 
                 choices.append(entry)
             except Exception as e:
@@ -3232,6 +3251,13 @@ class AnkimonItemsWeb(QDialog):
             return {"ok": False, "message": "Item not found in your bag."}
         if (item.get("owned_quantity") or 0) <= 0:
             return {"ok": False, "message": "You don't own that item."}
+        if item.get("use_disabled"):
+            return {"ok": False, "message": "This item isn't usable yet."}
+        if item_name.lower() == "shiny-charm":
+            return {
+                "ok": False,
+                "message": "The Shiny Charm works automatically in your bag.",
+            }
         if self.item_window is None:
             return {"ok": False, "message": "Item bag service unavailable."}
         if not individual_id:
@@ -3406,13 +3432,16 @@ class AnkimonItemsWeb(QDialog):
                     "value": bool(val),
                 }
             )
-        return {
+        entry = {
             "key": "__chips__" + chip_def["label"].lower().replace(" ", "_"),
             "label": chip_def["label"],
             "description": chip_def.get("description", ""),
             "type": "chips",
             "chips": chips,
         }
+        if chip_def.get("note"):
+            entry["note"] = chip_def["note"]
+        return entry
 
     def _serialize_settings_list(
         self, friendly_names, key_by_friendly, name_map, desc_map, config
@@ -3478,9 +3507,9 @@ class AnkimonItemsWeb(QDialog):
             entry.update(settings_schema.serialize_secret_setting(value))
             return entry
 
-        if key == "misc.active_region":
+        if key in settings_schema.SELECT_OPTIONS:
             entry["type"] = "select"
-            entry["options"] = settings_schema.ACTIVE_REGION_OPTIONS
+            entry["options"] = settings_schema.SELECT_OPTIONS[key]
         elif isinstance(value, bool):
             entry["type"] = "boolean"
         elif isinstance(value, int):
@@ -3520,8 +3549,7 @@ class AnkimonItemsWeb(QDialog):
             explicit_overrides = {
                 key
                 for key in payload
-                if key in HUD_TOGGLE_AUTO_SYNC_KEYS
-                or key in GIF_TOGGLE_AUTO_SYNC_KEYS
+                if key in HUD_TOGGLE_AUTO_SYNC_KEYS or key in GIF_TOGGLE_AUTO_SYNC_KEYS
             }
         elif isinstance(explicit_overrides, (list, tuple, set)):
             explicit_overrides = {
@@ -3727,7 +3755,7 @@ class AnkimonItemsWeb(QDialog):
             setup_reviewer_ui(
                 config.get("controls.catch_key", "6"),
                 config.get("controls.defeat_key", "5"),
-                config.get("controls.pokemon_buttons", True),
+                config.get("controls.pokemon_buttons", "on"),
                 config.get("controls.team_cycle_key", "9"),
             )
         except Exception:

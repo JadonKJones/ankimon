@@ -38,6 +38,12 @@ def start(main, enemy, *, settings=None, team=()):
         },
     )
     driver.set_enemy(enemy)
+    # Dig fails on the ocean scene, which a random encounter picks about one
+    # time in ten. Keep these battles on land so the outcome is the same
+    # every run.
+    tracker = driver.services.tracker
+    tracker.battlescene_file = "ground_pkmnbattlescene.png"
+    tracker.randomize_battle_scene = lambda: None
     return driver
 
 

@@ -21,10 +21,11 @@ from aqt.operations import QueryOp
 
 from ..resources import addon_dir
 from ..save_import import _fsync_directory, _is_link
+from . import github_api
 
 REPO_OWNER = "h0tp-ftw"
 REPO_NAME = "ankimon"
-GITHUB_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}"
+GITHUB_API = github_api.ANKIMON_API
 GIT_REMOTE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}.git"
 DOWNLOAD_TIMEOUT = 30
 USER_AGENT = "Ankimon-Updater (https://github.com/h0tp-ftw/ankimon)"
@@ -438,14 +439,18 @@ def is_newer_version(candidate: str, installed: str) -> bool:
     return _version_key(candidate) > _version_key(installed)
 
 
-def latest_release_for_channel(channel: str) -> Optional[dict]:
+def latest_release_for_channel(
+    channel: str, *, releases: Optional[list[dict]] = None
+) -> Optional[dict]:
     """Newest supported release (>= MIN_UPDATER_VERSION) on ``channel``.
     stable = tags without "-E", experimental = tags ending in "-E". Returns the
     release dict from ``fetch_releases`` (name/body/zipball_url) or None. "main"
     returns None — it's a branch, handled by the branch-SHA poll, not releases."""
     if channel == CHANNEL_MAIN:
         return None
-    matches = [r for r in fetch_releases() if channel_of_tag(r["name"]) == channel]
+    if releases is None:
+        releases = fetch_releases()
+    matches = (r for r in releases if channel_of_tag(r["name"]) == channel)
     return max(matches, key=lambda r: _version_key(r["name"]), default=None)
 
 
@@ -460,10 +465,12 @@ def _get_settings():
         return None
 
 
-def get_update_channel() -> str:
-    """The user's selected auto-update channel. Defaults to matching the installed
-    build — an "-E" build → experimental, otherwise stable — until the user picks
-    one in the update dialog. Any unrecognized stored value falls back the same way."""
+def get_update_channel(*, installed_version: Optional[str] = None) -> str:
+    """Follow the installed build until the user selects a notification channel.
+
+    The updater can read a new manifest before Anki restarts. The startup poll
+    uses the build flag from the running process.
+    """
     settings = _get_settings()
     raw = None
     if settings is not None:
@@ -476,21 +483,26 @@ def get_update_channel() -> str:
     state = read_update_state()
     if state and state.get("source_type") == "branch":
         return CHANNEL_MAIN
+    if installed_version:
+        return channel_of_tag(installed_version)
     from ..resources import IS_EXPERIMENTAL_BUILD
 
     return CHANNEL_EXPERIMENTAL if IS_EXPERIMENTAL_BUILD else CHANNEL_STABLE
 
 
-def set_update_channel(channel: str) -> None:
-    """Persist the user's channel choice (ignored if not a known channel)."""
+def set_update_channel(channel: str) -> bool:
+    """Save a notification preference without changing the installed build."""
     if channel not in UPDATE_CHANNELS:
-        return
+        return False
     settings = _get_settings()
-    if settings is not None:
-        try:
-            settings.set("misc.update_channel", channel)
-        except Exception as e:
-            print(f"Ankimon Updater: Failed to save update channel: {e}")
+    if settings is None:
+        return False
+    try:
+        settings.set("misc.update_channel", channel)
+    except Exception as e:
+        print(f"Ankimon Updater: Failed to save update channel: {e}")
+        return False
+    return True
 
 
 def _make_request(
@@ -507,7 +519,7 @@ def _api_get(endpoint: str) -> Optional[dict]:
     req = _make_request(url)
     _api_request_state.error = None
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+        with github_api.open_update(req, timeout=DOWNLOAD_TIMEOUT) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", errors="replace")
@@ -600,8 +612,27 @@ def fetch_releases(per_page: Optional[int] = None) -> list[dict]:
             "published_at": r.get("published_at") or r.get("created_at"),
         }
         for r in data
-        if _is_supported_version(r["tag_name"])
+        # A maintainer's token can also see unpublished drafts.
+        if not r.get("draft") and _is_supported_version(r["tag_name"])
     ]
+
+
+def fetch_release_by_tag(tag: str) -> Optional[dict]:
+    """The raw GitHub release published for ``tag``, or None.
+
+    On None, :func:`consume_api_error` (same thread) tells a definitive
+    ``"not_found"`` (no published release; drafts 404 for anonymous callers)
+    apart from a transient failure. A tag unsafe to put in an API path is
+    reported as ``"not_found"`` — it can't name a release either.
+    """
+    if not _is_safe_ref(tag):
+        _api_request_state.error = "not_found"
+        return None
+    data = _api_get(f"releases/tags/{tag}")
+    if isinstance(data, dict) and data.get("draft"):
+        _api_request_state.error = "not_found"
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def order_tags_by_release_order(tags: list[dict], releases: list[dict]) -> list[dict]:
@@ -1092,7 +1123,7 @@ def persist_update_state_commit_metadata(
 def _download_zip_to_temp(url: str, progress_cb=None) -> Optional[str]:
     req = _make_request(url)
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+        with github_api.open_update(req, timeout=DOWNLOAD_TIMEOUT) as resp:
             total = int(resp.headers.get("Content-Length", 0))
 
             # Create a named temporary file that persists after closing the object
@@ -1242,10 +1273,10 @@ def _extract_ref_from_prefix(src_prefix: str) -> str:
 
 
 def _fetch_submodule_sha(ref: str) -> Optional[str]:
-    url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/contents/src/Ankimon/poke_engine?ref={ref}"
+    url = f"{GITHUB_API}/contents/src/Ankimon/poke_engine?ref={quote(ref, safe='')}"
     req = _make_request(url)
     try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:
+        with github_api.open_update(req, timeout=DOWNLOAD_TIMEOUT) as resp:
             data = json.loads(resp.read().decode())
             if isinstance(data, dict) and data.get("type") == "submodule":
                 return data.get("sha")
