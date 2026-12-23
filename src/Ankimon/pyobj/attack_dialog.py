@@ -14,7 +14,7 @@ from PyQt6.QtGui import QIcon, QColor
 
 from ..utils import format_move_name
 from ..functions.pokedex_functions import find_details_move
-from ..functions.gui_functions import type_icon_path, move_category_path
+from ..functions.gui_functions import type_icon_path, move_category_path, set_window_icon
 
 
 class AttackDialog(QDialog):
@@ -28,6 +28,7 @@ class AttackDialog(QDialog):
 
     def __init__(self, attacks, new_attack, parent=None):
         super().__init__(parent)
+        set_window_icon(self)
         self.attacks = list(attacks)
         self.new_attack = new_attack
         self.selected_attack = None
@@ -80,7 +81,7 @@ class AttackDialog(QDialog):
 
     def initUI(self):
         new_display = format_move_name(self.new_attack)
-        self.setWindowTitle(f"Learn {new_display}?")
+        self.setWindowTitle("Ankimon")
         self.setMinimumSize(820, 340)
 
         layout = QVBoxLayout(self)

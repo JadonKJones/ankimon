@@ -20,7 +20,8 @@ from .functions.badges_functions import (
 from .functions.battle_functions import (
     update_pokemon_battle_status,
     validate_pokemon_status,
-    process_battle_data,
+    BattleLine,
+    battle_lines,
 )
 from .functions.drawing_utils import tooltipWithColour
 from .utils import (
@@ -30,7 +31,7 @@ from .utils import (
     is_alive,
     random_item,
 )
-from .functions.ankimon_hooks_to_poke_engine import (
+from .poke_engine_hooks import (
     COMPANION_SWITCH,
     clear_active_pokemon_status,
     round_interrupts_status_rest,
@@ -41,7 +42,7 @@ from .functions.ankimon_hooks_to_poke_engine import (
     switch_out_ability,
     sync_active_pokemon_hp,
 )
-from .functions.battle_abilities import traps_player
+from .poke_engine_hooks.patches.abilities import traps_player
 from .functions.hp_recovery import (
     REGEN_TICK_SECONDS,
     current_timestamp,
@@ -662,7 +663,7 @@ def on_review_card(*args):
             # A status that landed this round starts resting toward a cure.
             _rest_active_status(main_pokemon, s.new_state)
 
-            formatted_battle_log = process_battle_data(
+            lines = battle_lines(
                 battle_info=battle_info,
                 multiplier=multiplier,
                 main_pokemon=main_pokemon,
@@ -698,12 +699,11 @@ def on_review_card(*args):
                 swapped_name = (
                     getattr(main_pokemon, "display_name", None) or main_pokemon.name
                 )
-                formatted_battle_log = (
-                    f"{swapped_name} is switching in and lost its turn!\n"
-                    + (formatted_battle_log or "")
-                )
+                text = f"{swapped_name} is switching in and lost its turn!"
+                lines.insert(0, BattleLine(text, "user", headline=True))
 
-            tooltipWithColour(formatted_battle_log, color)
+            formatted_battle_log = "\n".join(lines)
+            tooltipWithColour(formatted_battle_log, color, lines=lines)
 
             # Observable turn outcome for the agent harness.
             events.emit(
@@ -719,12 +719,11 @@ def on_review_card(*args):
                 multiplier=multiplier,
             )
 
+            if true_dmg_from_enemy_move > 0:
+                _show_hp_change(main_pokemon, -int(true_dmg_from_enemy_move), x=-150)
             if true_dmg_from_enemy_move > 0 and (multiplier < 1 or opponent_forced):
                 reviewer_obj.myseconds = settings_obj.compute_special_variable(
                     "animate_time"
-                )
-                tooltipWithColour(
-                    f" -{true_dmg_from_enemy_move} HP ", "#F06060", x=-200
                 )
                 play_effect_sound(settings_obj, "HurtNormal")
 
@@ -732,7 +731,7 @@ def on_review_card(*args):
                 reviewer_obj.seconds = settings_obj.compute_special_variable(
                     "animate_time"
                 )
-                tooltipWithColour(f" -{true_dmg_from_user_move} HP ", "#F06060", x=200)
+                _show_hp_change(enemy_pokemon, -int(true_dmg_from_user_move), x=150)
                 if is_review_based_damage_enabled:
                     if multiplier == 1:
                         play_effect_sound(settings_obj, "HurtNormal")
@@ -746,18 +745,10 @@ def on_review_card(*args):
                 reviewer_obj.seconds = 0
 
             if int(heals_to_user) != 0:
-                heal_color = "#68FA94" if heals_to_user > 0 else "#F06060"
-                sign = "+" if heals_to_user > 0 else ""
-                tooltipWithColour(
-                    f" {sign}{int(heals_to_user)} HP ", heal_color, x=-250
-                )
+                _show_hp_change(main_pokemon, int(heals_to_user), x=-300)
 
             if int(heals_to_opponent) != 0:
-                heal_color = "#68FA94" if heals_to_opponent > 0 else "#F06060"
-                sign = "+" if heals_to_opponent > 0 else ""
-                tooltipWithColour(
-                    f" {sign}{int(heals_to_opponent)} HP ", heal_color, x=250
-                )
+                _show_hp_change(enemy_pokemon, int(heals_to_opponent), x=300)
 
             encounter_replaced = False
             if enemy_pokemon.hp < 1:
@@ -942,6 +933,20 @@ def on_review_card(*args):
         show_warning_with_traceback(
             exception=e, message="An error occurred in reviewer:"
         )
+
+
+def _show_hp_change(pokemon, amount, x):
+    """Say whose HP went up or down. ``x`` puts the message on that Pokémon's side."""
+    name = getattr(pokemon, "display_name", None) or str(pokemon.name).capitalize()
+    tooltipWithColour(
+        services.translator.translate(
+            "battle_hp_change",
+            pokemon_name=name,
+            amount=f"{'+' if amount > 0 else '−'}{abs(amount)}",
+        ),
+        "#68FA94" if amount > 0 else "#F06060",
+        x=x,
+    )
 
 
 def _trapped_from_fleeing():

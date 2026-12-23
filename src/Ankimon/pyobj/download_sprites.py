@@ -10,6 +10,7 @@ from ..resources import user_path_sprites
 from ..services import services
 from ..gui_entities import AgreementDialog
 from .github_api import get_sprite_metadata
+from .sprite_updater import mark_sprites_unverified
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
@@ -20,6 +21,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QMessageBox,
 )
+from ..functions.gui_functions import set_window_icon
 
 
 class DownloadThread(QThread):
@@ -400,6 +402,7 @@ class DownloadThread(QThread):
                 manifest_path.unlink()
         except OSError:
             pass
+        mark_sprites_unverified(self.dest_dir_path)
 
         self.download_finished_signal.emit(
             True, "Sprites download and extraction complete!"
@@ -409,6 +412,7 @@ class DownloadThread(QThread):
 class DownloadDialog(QDialog):
     def __init__(self, parent=None, force_download=False):
         super().__init__(parent)
+        set_window_icon(self)
 
         self.force_download = force_download
         self.setWindowTitle("Ankimon Sprites Download")

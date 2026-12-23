@@ -26,7 +26,6 @@ DEFAULT_CONFIG = {
     "battle.auto_catch_wishlist": [25, 133],
     "battle.cards_per_round": 2,
     "battle.daily_average": 100,
-    "battle.card_max_time": 60,
     "battle.review_based_damage": True,
     "battle.ignore_learning_cards": False,
     "battle.heal_on_swap": False,
@@ -41,16 +40,21 @@ DEFAULT_CONFIG = {
     "controls.shortcut_labels": "hide_reviewer",
     "controls.defeat_key": "5",
     "controls.catch_key": "6",
+    # Keys that only defeat or only catch, at any time. Empty means no key.
+    "controls.defeat_only_key": "",
+    "controls.catch_only_key": "",
     "controls.team_cycle_key": "9",
     "controls.team_cycle_count": 3,
     "controls.key_for_opening_closing_ankimon": "Ctrl+Shift+P",
     "controls.allow_to_choose_moves": False,
     "gui.animate_time": True,
+    "gui.ankidex_type_colors": True,
     "gui.gif_in_collection": True,
     "gui.gif_in_ankimon_window": False,
     "gui.gif_mode_override": False,
     "gui.show_sprites_across_ankimon": True,
     "gui.hud_styling": True,
+    "gui.web_theme": "auto",
     "gui.pop_up_dialog_message_on_defeat": False,
     "gui.pop_up_dialog_message_on_encounter": False,
     "gui.pop_up_dialog_message_on_item": True,
@@ -126,6 +130,14 @@ DEFAULT_CONFIG = {
     "mobile.enabled": True,
     "mobile.resolution_mode": "manual",
     "mobile.inactive_companions": [],
+    # Chosen on the Mobile & Web Reviews page. None follows the battle setting.
+    "mobile.automatic_battle": None,
+    "mobile.auto_catch_rare": None,
+    # Rare entrances in battle replays: how many were seen, and the kinds turned off.
+    "mobile.entrances_seen": 0,
+    "mobile.entrances_off": [],
+    "mobile.entrances_destructive": True,
+    "mobile.entrances_more_lines": False,
     "leaderboard.username": "",
     "leaderboard.api_key": "",
 }
@@ -347,6 +359,8 @@ class Settings:
         for key in (
             "controls.defeat_key",
             "controls.catch_key",
+            "controls.defeat_only_key",
+            "controls.catch_only_key",
             "controls.team_cycle_key",
         ):
             if isinstance(config.get(key), int):
@@ -621,36 +635,6 @@ class Settings:
         elif key == "animate_time":
             animate_time = self.config.get("gui.animate_time", False)
             return 0.8 if animate_time else 0
-
-        elif key == "xp_bar_location":
-            xp_bar_config = self.config.get("gui.hud_xp_bar", True)
-            xp_bar_location = int(self.config.get("gui.xp_bar_location", 2))
-
-            if xp_bar_config:
-                if xp_bar_location == 1:
-                    return "top"
-                elif xp_bar_location == 2:
-                    return "bottom"
-            return None  # Default when XP bar is disabled
-
-        elif key == "xp_bar_spacer":
-            xp_bar_config = self.config.get("gui.hud_xp_bar", True)
-            xp_bar_location = self.config.get("gui.xp_bar_location", 0)
-
-            if xp_bar_config:
-                if xp_bar_location == 2:  # Bottom
-                    return 20
-                elif xp_bar_location == 1:  # Top
-                    return 0
-            return 0  # Default spacer
-
-        elif key == "hp_only_spacer":
-            hp_bar_config = self.config.get("gui.hud_hp_bars", True)
-            return 15 if not hp_bar_config else 0
-
-        elif key == "wild_hp_spacer":
-            hp_bar_config = self.config.get("gui.hud_hp_bars", True)
-            return 65 if not hp_bar_config else 0
 
         else:
             raise ValueError(f"Unknown key: {key}")
