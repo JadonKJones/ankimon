@@ -172,8 +172,25 @@ def _build_sprite_box(container_size, sprite_size, challenge_pokemon, show_sprit
 # --- Module-level functions for Monthly Challenges ---
 
 
-def create_monthly_challenge_pokemon(pokemon_data, make_shiny=False):
-    """Creates a Pokémon dictionary from monthly challenge data."""
+def _highest_team_level(db):
+    """Return the highest level on the team, or the main Pokémon's without one."""
+    members = [db.get_pokemon(slot["individual_id"]) for slot in db.get_team()]
+    members = [member for member in members if member] or [db.get_main_pokemon()]
+    levels = []
+    for member in members:
+        try:
+            levels.append(int(member.get("level", 1)))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return max(levels, default=1)
+
+
+def create_monthly_challenge_pokemon(pokemon_data, make_shiny=False, min_level=1):
+    """Creates a Pokémon dictionary from monthly challenge data.
+
+    ``min_level`` raises a challenge Pokémon that would arrive below it; a
+    challenge published at a higher level keeps that level.
+    """
     base_stats = pokemon_data.get("stats")
     if not isinstance(base_stats, dict):
         base_stats = {}
@@ -183,7 +200,7 @@ def create_monthly_challenge_pokemon(pokemon_data, make_shiny=False):
     iv = pokemon_data.get("iv")
     if not isinstance(iv, dict):
         iv = {"hp": 15, "atk": 15, "def": 15, "spa": 15, "spd": 15, "spe": 15}
-    level = max(1, int(pokemon_data.get("level", 1)))
+    level = max(1, int(pokemon_data.get("level", 1)), min_level)
     # The same formula the database clamps saved HP against, so a fresh
     # award's "full" HP can never disagree with its stored max.
     from .database_manager import AnkimonDB
@@ -1500,7 +1517,9 @@ def check_and_award_monthly_pokemon(logger, defer=True, *, reclaim=False):
                     make_shiny = True
 
         new_pokemon = create_monthly_challenge_pokemon(
-            challenge_pokemon_data, make_shiny=make_shiny
+            challenge_pokemon_data,
+            make_shiny=make_shiny,
+            min_level=_highest_team_level(db),
         )
         shiny_text = " (Shiny)" if new_pokemon["shiny"] else ""
 

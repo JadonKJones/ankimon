@@ -1099,3 +1099,31 @@ def test_monthly_challenge_and_traded_shedinja_have_one_hp():
         assert (
             trade.calculate_max_hp(61, 33, {"hp": 0}, {"hp": 12}, pokemon_id=291) == 87
         )
+
+
+@pytest.mark.parametrize(
+    "team, main, published, expected",
+    [
+        ([40, 72, 55], 40, 5, 72),
+        ([40, 72], 40, 90, 90),
+        ([], 33, 5, 33),
+        ([], None, 5, 5),
+    ],
+)
+def test_monthly_pokemon_arrives_at_team_level(team, main, published, expected):
+    rows = {str(i): {"level": level} for i, level in enumerate(team)}
+    db = MagicMock()
+    db.get_team.return_value = [{"individual_id": key} for key in rows]
+    db.get_pokemon.side_effect = rows.get
+    db.get_main_pokemon.return_value = None if main is None else {"level": main}
+    payload = {
+        "name": "TestMon",
+        "id": 1,
+        "individual_id": "test-id",
+        "level": published,
+        "stats": {"hp": 80},
+    }
+    create = pokemon_trade_module.create_monthly_challenge_pokemon
+    made = create(payload, min_level=pokemon_trade_module._highest_team_level(db))
+    assert made["level"] == expected
+    assert made["current_hp"] == create({**payload, "level": expected})["current_hp"]
