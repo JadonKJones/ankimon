@@ -38,6 +38,14 @@ Enable each generation you want to encounter:
 - `misc.gen8` [true/false]
 - `misc.gen9` [true/false]
 
+### Learning moves
+
+By default, Ankimon fills empty slots and asks which moves to keep once a Pokémon knows four. Turn on **Training → XP and rewards → Auto Move Replacement** (`battle.auto_move_replacement`) to let Ankimon decide on level-up and evolution, including XP Share and mobile reviews.
+
+Ankimon compares the current moves with newly offered moves. It weighs what each move does in an Ankimon battle, accuracy, Attack and Special Attack, same-type bonuses and coverage against different types. It favors moves needed for evolution and keeps the current set on a tie. Eevee never picks up a Fairy move this way, because that would rule out Espeon and Umbreon.
+
+Automatic choices never replace a locked move. You lock and unlock moves in the **Pokémon PC**, and a move you teach there yourself is locked right away. If all four moves are locked, nothing changes. Otherwise a message names the forgotten move, and the Pokémon PC lets you take back the last automatic change. To teach an available move yourself, open the Pokémon PC, select the Pokémon and click the move you want to replace. Turning the setting on also settles move choices from mobile reviews that were still waiting.
+
 ### Level cap
 
 `misc.remove_level_cap` [true/false] (default: false): Allow Pokémon to level beyond 100.
@@ -130,23 +138,17 @@ Open **Ankimon → Settings… → Shortcuts** to change the buttons and key lab
 - `gui.view_main_front` [true/false]: Show your main Pokémon from the front when reviewer GIFs are enabled. Disable it to show the back view.
 - `gui.animate_time` [true/false]: Play a brief animation when either Pokémon takes damage.
 - `gui.ankidex_type_colors` [true/false]: Color the links on the Ankidex's Discovery Map by Pokémon type. Turn it off to make them all blue.
-- `gui.gif_in_collection` [true/false]: Show animated sprites (GIFs) instead of static sprites in the PC box, during reviews, and other windows.
+- `gui.gif_in_collection` [true/false]: Show animated sprites (GIFs) instead of static sprites in the Pokémon PC, during reviews, and other windows.
+- `gui.pc_disable_animations` [true/false] (default: false): **Disable animations** in the sidebar of the Pokémon PC. It has still sprites there and stops the sky, the sparks and the glint of shiny names. Other windows keep their animations.
 - `gui.show_sprites_across_ankimon` defaults to `true`. Turn it off for a text-only display without sprites, GIFs or HP and XP bars. The separate Ankimon window keeps its graphics.
-- **Color Theme** (`gui.web_theme`) in **Settings → General** sets the look of Items, Ankidex, Team, Profile, Settings, Mobile & Web Reviews, Update Manager and Backup Manager. **Match Anki** (`auto`, default) uses the theme from Anki's own preferences. If Anki is set to follow your system, these screens change with Windows, macOS or Linux too. Choose **Dark** (`dark`) or **Light** (`light`) to keep one theme. Saving applies it right away.
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:7b2cf85308cc5aee9fc2abb95a322f6f058758f6a51fbdce027bf1eb5d419dce -->
-
-When animated sprites are off and sprites are shown, the PC box Pokémon details view scales static PNG sprites to fit within 150 × 150 pixels while preserving their aspect ratio.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- **Color Theme** (`gui.web_theme`) in **Settings → General** sets the look of Items, Ankidex, Team, the Pokémon PC, Profile, Settings, Mobile & Web Reviews, Update Manager and Backup Manager. **Match Anki** (`auto`, default) uses the theme from Anki's own preferences. If Anki is set to follow your system, these screens change with Windows, macOS or Linux too. Choose **Dark** (`dark`) or **Light** (`light`) to keep one theme. Saving applies it right away.
 
 ### Messages
 
 - `gui.show_reviewer_popups` (default `true`) controls notifications during card review. Turn it off to hide battle messages, tooltips, and reward or encounter pop-ups. Turning it back on restores your individual notification preferences.
 - **Battle Log Position** (`gui.battle_log_position`) defaults to **Over card (classic)** (`overlay`), which floats messages above the HUD without moving the card. Choose **Below card** (`below`) in **Settings → HUD & reviewer → Messages** to put messages in a row above the answer buttons and keep the card text uncovered. Both modes respect **Show Reviewer Pop-Ups**, **Battle Log** and **Message Box Display Time**.
-- `gui.reviewer_text_message_box` [true/false]: Show battle messages in the reviewer, and which Pokémon lost or gained HP.
+- **Battle Log** (`gui.reviewer_text_message_box`) [true/false]: Show battle messages in the reviewer, and which Pokémon lost or gained HP.
+- **Moves** (`gui.battle_log_moves`) and **Effects** (`gui.battle_log_effects`) [true/false] (default: true) in **Settings → HUD & reviewer → Elements** choose which part of a turn the battle log shows. Turn off **Effects** to see only the names of the moves. Turn off **Moves** to see only what came of them, such as `-41` beside the HP. With both off, you still see other news such as a level-up. Both need **Battle Log**.
 - `gui.reviewer_text_message_box_time` [1–5 seconds]: How long each battle message stays visible.
 - `gui.show_missed_and_blocked_attacks` [true/false] (default: false): Adds a second line to the battle messages to show more detail.
 - `gui.pop_up_dialog_message_on_defeat` [true/false]: Show Anki popups when a wild Pokémon is defeated or your Pokémon levels up.
@@ -172,10 +174,13 @@ Enable an element to show it; disable it to hide it.
 - `gui.hud_pokemon_gender` [true/false]: Gender symbol (♂/♀) next to the name. Genderless Pokémon show nothing.
 - `gui.hud_pokemon_lvl` [true/false]: Level.
 - `gui.hud_pokemon_name` [true/false]: Pokémon names.
-- `gui.hud_enemy_shiny_indicator` [true/false]: A star for shiny wild Pokémon.
-- `gui.hud_player_shiny_indicator` [true/false]: A star for your shiny main Pokémon.
+- `gui.hud_enemy_type` [true/false] (default: false): The wild Pokémon's types, such as Fire. They change if its type changes in battle, as with Protean.
+- `gui.hud_enemy_shiny_indicator` [true/false]: The name of a shiny wild Pokémon in gold. A star if names or Styling are off.
+- `gui.hud_player_shiny_indicator` [true/false]: The name of your shiny main Pokémon in gold. A star if names or Styling are off.
 
-`gui.hud_status_badge` [true/false]: Show conditions such as Burned, and a faint, for both Pokémon. With Styling on, stat boosts always show beside them. With Styling off, this setting also shows stat multipliers and supported conditions such as `*ASLEEP` or `*BADLY POISONED` beside Pokémon details. Your Pokémon's conditions need at least one visible detail: ID, generation, level, or name. Automatic battle hides the plain FAINTED line, but conditions can still appear.
+**Player Status** (`gui.hud_player_status_badge`) and **Enemy Status** (`gui.hud_enemy_status_badge`) [true/false] (default: true): Show conditions such as Burned, and a faint, above your Pokémon and above the wild one. With Styling on, stat boosts always show beside them. With Styling off, these settings also show that Pokémon's stat multipliers and supported conditions such as `*ASLEEP` or `*BADLY POISONED` beside its details. Your Pokémon's conditions then need at least one visible detail: ID, generation, level, or name. Automatic battle hides the plain FAINTED line, but conditions can still appear. If you had turned off the earlier **Status** setting (`gui.hud_status_badge`), both start turned off.
+
+**Status Style** (`gui.hud_status_style`) (default: `box`): **Box** (`box`) shows each condition in a box of its own color. **Minimal** (`minimal`) shows it as plain text. Needs Styling.
 
 `gui.hud_owned_indicator` [true/false] (default: true): Mark wild Pokémon whose exact species or form you have caught before. With Styling on, this setting is called **Pokéball Icon** and shows a Pokéball. With Styling off, it is called **Captured State** and shows `[CAPTURED]` beside the opponent's name or status. The marker remains after you release, evolve, or trade away that Pokémon. New catches and incoming trades update it without a restart.
 
@@ -189,6 +194,7 @@ Enable an element to show it; disable it to hide it.
 
 - `misc.YouShallNotPass_Ankimon_News` [true/false]: Hide the update patch notes popup at startup when set to `true`.
 - `misc.ssh` [true/false] (default: true): Allow automatic update checks and changelog downloads at startup. This setting is labelled **Allow Background Checks** (formerly **SSH Access**). Disable it if these checks cause connection errors, such as on restricted networks. Restart Anki after changing it. Sprite update checks run independently and remain enabled.
+- `misc.ankiweb_updates` [true/false] (default: false): Let Anki offer new versions of Ankimon from AnkiWeb, in its own pop-up and in **Tools → Add-ons → Check for Updates**. While it is off, Ankimon tells you about new versions itself, through its [Update Manager](https://github.com/h0tp-ftw/ankimon/blob/main/docs/update_manager.md), and Anki only offers one if Ankimon fails to start. This setting is labelled **AnkiWeb updates**.
 
 ## Language
 

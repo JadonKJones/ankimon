@@ -18,6 +18,7 @@ import uuid
 # Configures Chromium and imports WebEngine before creating QApplication.
 from harness.checks.probe_real_webengine import _run_javascript, _wait_until
 from harness.real_env import start_real_session
+from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWebEngineCore import QWebEnginePage, qWebEngineChromiumVersion
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -136,12 +137,14 @@ SWITCHES = {
     "gui.hud_pokemon_id": ("#name-display #", "#myname-display #"),
     "gui.hud_pokemon_gen": ("#name-display Gen", "#myname-display Gen"),
     "gui.hud_pokemon_gender": ("#name-display ♂", "#myname-display ♀"),
-    "gui.hud_pokemon_lvl": ("#name-display Lv.", "#myname-display Lv."),
+    "gui.hud_pokemon_lvl": ("#name-display Lv", "#myname-display Lv"),
     "gui.hud_pokemon_name": ("#name-display b", "#myname-display b"),
-    "gui.hud_status_badge": ("#pokestatus", "#mypokestatus"),
+    "gui.hud_enemy_type": (".types",),
+    "gui.hud_enemy_status_badge": ("#pokestatus",),
+    "gui.hud_player_status_badge": ("#mypokestatus",),
     "gui.hud_owned_indicator": ("#owned-indicator-badge",),
-    "gui.hud_enemy_shiny_indicator": ("#name-display svg",),
-    "gui.hud_player_shiny_indicator": ("#myname-display svg",),
+    "gui.hud_enemy_shiny_indicator": ("#name-display shiny",),
+    "gui.hud_player_shiny_indicator": ("#myname-display shiny",),
 }
 
 # Every part of the HUD, and what the lines hold, in CSS pixels.
@@ -154,11 +157,11 @@ MEASURE = """
                 width: r.width, height: r.height};
     };
     const all = selector => [...root.querySelectorAll(selector)];
-    const parts = all('.stats, .status, .boost, .sprite, .xp').map(el => ({
+    const parts = all('.stats, .types, .status, .boost, .sprite, .xp').map(el => ({
         ...box(el), id: el.id, kind: el.classList[0],
         side: el.closest('.side') ? el.closest('.side').id : 'xp',
         text: el.textContent.trim(),
-        inside: [...el.querySelectorAll('*')].filter(child => !child.closest('svg') && getComputedStyle(child).display !== 'contents')
+        inside: [...el.querySelectorAll('*')].filter(child => !child.closest('svg, b *') && getComputedStyle(child).display !== 'contents')
             .map(box),
     }));
     const style = selector => {
@@ -179,8 +182,9 @@ MEASURE = """
         colors: {
             label: style('#xp_text')?.color, value: style('#hp-display')?.color,
             xp: style('#xp-bar > div')?.backgroundColor,
-            // No text has a box. What is behind it has the card's own color.
-            boxes: all('.stats, .info, .name-line, .name-line > *, .value, .status, .boost, .xp, .label')
+            // No text has a box. What is behind it has the card's own color. The box of
+            // a condition is drawn over that, see _check_conditions.
+            boxes: all('.stats, .info, .name-line, .name-line > *, .value, .types, .status, .boost, .xp, .label')
                 .map(el => getComputedStyle(el).backgroundColor)
                 .filter(color => color !== 'rgba(0, 0, 0, 0)'
                     && color !== root.querySelector('#ankimon-hud').style.getPropertyValue('--card'))
@@ -316,11 +320,14 @@ def _check_layout(case, result):
 
 
 def _check_everything_on(hud):
-    """Long names, a condition and seven boosts on both sides, at every size."""
+    """Long names, a condition and seven boosts on both sides, at every size.
+
+    Dark mode has the conditions in a box, light mode as text."""
     stages = dict(atk=2, spa=6, spe=1, accuracy=-1, evasion=-6)
     stages["def"], stages["spd"] = -2, 3
     hud.main.nickname = "Sir Reginald the Extraordinary <b>&"
     hud.enemy.nickname = "Crabominable"
+    hud.enemy.type = ["Fighting", "Electric"]
     cases = 0
     for width, mode, dark, location, full in itertools.product(
         (420, 840, 1180), (0, 1, 2), (False, True), (1, 2), (False, True)
@@ -331,7 +338,11 @@ def _check_everything_on(hud):
         for pokemon in (hud.main, hud.enemy):
             pokemon.battle_status = "tox" if full else "par"
             pokemon.stat_stages = dict(stages) if full else {"spa": 2}
-        result = hud.draw(show_mainpkmn_in_reviewer=mode, xp_bar_location=location)
+        result = hud.draw(
+            show_mainpkmn_in_reviewer=mode,
+            xp_bar_location=location,
+            hud_status_style="box" if dark else "minimal",
+        )
         _check_layout(case, result)
         assert result["under"] != "ankimon-hud-host", (case, "the HUD takes clicks")
 
@@ -367,8 +378,9 @@ def _check_switches(hud):
                 const el = window.testHudRoot.querySelector(element);
                 if (!el) return false;
                 if (!text) return el.getBoundingClientRect().width > 0;
-                return ['b', 'svg'].includes(text)
-                    ? Boolean(el.querySelector(text)) : el.textContent.includes(text);
+                // A gold name, or a star when names are hidden
+                const part = {b: 'b', shiny: '.foil, svg'}[text];
+                return part ? Boolean(el.querySelector(part)) : el.textContent.includes(text);
             }))(%s)"""
             % json.dumps(everything),
         )
@@ -413,6 +425,168 @@ def _check_switches(hud):
     return len(SWITCHES)
 
 
+def _check_conditions(hud):
+    """A condition is in a box of its own color, or text that looks like the boosts.
+    Both Pokémon have the same one, mirrored, and nothing else moves with the style.
+
+    The types are off here: the wild one's stand between its sprite and its condition."""
+    from Ankimon.const import status_names
+    from Ankimon.pixel_theme import colors
+
+    look = """(() => {
+        const root = window.testHudRoot;
+        const all = selector => [...root.querySelectorAll(selector)];
+        const box = el => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+        return {conditions: all('#mypokestatus, #pokestatus').map(el => {
+                const style = getComputedStyle(el), layer = part => getComputedStyle(el, part);
+                return {text: el.innerText, color: style.color, size: style.fontSize,
+                    fill: layer('::after').content === 'none' ? '' : layer('::after').backgroundColor,
+                    line: layer('::before').content === 'none' ? '' : layer('::before').backgroundColor,
+                    corners: layer('::after').clipPath.startsWith('polygon'), place: box(el)};
+            }),
+            boost: all('.boost').map(el => [getComputedStyle(el).color, getComputedStyle(el).fontSize])[0],
+            others: all('.stats, .sprite, .value, .name-line > *, .bar').map(box)};
+    })()"""
+    hud.resize(1180)
+    palette = colors(True)
+    ink = {False: _rgb(palette["type-ink"]), True: "rgb(255, 255, 255)"}
+    hp = hud.enemy.hp, hud.main.hp
+    hud.settings.set("gui.hud_enemy_type", False)
+    for dark, status in itertools.product((True, False), status_names):
+        _set_theme(dark)
+        for pokemon in (hud.main, hud.enemy):
+            pokemon.battle_status, pokemon.stat_stages = status, {"spa": 2}
+        # A Pokémon has only fainted at 0 HP, whatever its status says.
+        hud.enemy.hp = 0 if status == "fainted" else hp[0]
+        hud.settings.set("gui.show_mainpkmn_in_reviewer", 1)
+        case, name = (dark, status), status_names[status]
+        color = _rgb(palette[f"status-{status}"])
+        places = []
+        for style in ("box", "minimal"):
+            _check_layout((*case, style), hud.draw(hud_status_style=style))
+            found = _run_javascript(hud.page, look)
+            conditions = found["conditions"]
+            assert len(conditions) == (1 if status == "fainted" else 2), (case, found)
+            for one in conditions:
+                if style == "box":
+                    assert one["text"] == name.upper(), (case, one)
+                    assert one["fill"] == one["line"] == color, (case, color, one)
+                    assert one["corners"], (case, one)
+                    light = status in ("psn", "tox", "fainted")
+                    assert one["color"] == ink[light], (case, one)
+                else:
+                    assert one["text"] == name and not one["fill"], (case, one)
+                    assert [one["color"], one["size"]] == found["boost"], (case, one)
+            if len(conditions) == 2:
+                (left, top, right, bottom), wild = (c["place"] for c in conditions)
+                assert abs(left - (1180 - wild[2])) < 0.5, (case, style, conditions)
+                assert abs(right - (1180 - wild[0])) < 0.5, (case, style, conditions)
+                assert abs(top - wild[1]) + abs(bottom - wild[3]) < 0.5, (case, style)
+            places.append(found["others"])
+        assert places[0] == places[1], (case, "the style moved something")
+    hud.enemy.hp = hp[0]
+    _set_theme(True)
+    hud.draw(hud_status_style="box", hud_enemy_type=True)
+    return len(status_names)
+
+
+def _check_types_leave_room(hud):
+    """In a narrow window, long names wrap and the sprite keeps its size."""
+    language = hud.settings.get("misc.language")
+    hud.enemy.battle_status, hud.enemy.stat_stages = "fighting", {}
+    hud.resize(420)
+    # Fighting/Psychic in English, Dark/Ghost in Spanish, Ice/Bug in Italian
+    for number, types in (
+        (9, ["Fighting", "Psychic"]),
+        (7, ["Dark", "Ghost"]),
+        (8, ["Ice", "Bug"]),
+    ):
+        hud.settings.set("misc.language", number)
+        hud.enemy.type = types
+        for mode in (0, 1, 2):
+            sizes = []
+            for on in (True, False):
+                result = hud.draw(show_mainpkmn_in_reviewer=mode, hud_enemy_type=on)
+                _check_layout((number, types, mode, on), result)
+                sprite = next(p for p in result["parts"] if p["id"] == "PokeImage")
+                sizes.append(sprite["width"])
+            assert sizes == [96, 96], (types, mode, sizes)
+    hud.settings.set("misc.language", language)
+    hud.draw(hud_enemy_type=True)
+
+
+def _check_types_of_now(hud):
+    """Protean changes the type in the engine. The HUD has to show that one."""
+    from Ankimon.battle_loop import _state
+    from Ankimon.poke_engine_hooks import prepare_battle_state
+
+    shown = "[...window.testHudRoot.querySelectorAll('.types span')].map(el => el.innerText)"
+    before = _state.new_state
+    hud.enemy.type = ["Water", "Dark"]
+    _state.new_state = prepare_battle_state(hud.main, hud.enemy, None, 1)
+    hud.draw()
+    assert _run_javascript(hud.page, shown) == ["Water", "Dark"]
+    _state.new_state.opponent.active.types = ["ice"]
+    hud.draw()
+    assert _run_javascript(hud.page, shown) == ["Ice"]
+    assert hud.enemy.type == ["Water", "Dark"], "its own types go into the collection"
+    _state.new_state = before
+
+
+def _check_types(hud):
+    """The wild Pokémon's types are beside its sprite, each in its own color. A condition
+    and the boosts come and go beyond them, so the types stay where they are."""
+    from Ankimon.pixel_theme import TYPES, colors
+    from Ankimon.pyobj import reviewer_obj
+
+    # As large as the PNGs. The widest GIFs shrink for a condition in any case.
+    usual = reviewer_obj.sprite_html
+    reviewer_obj.sprite_html = lambda url, attributes: re.sub(
+        r'(width|height)=(%22|")\d+', r"\1=\g<2>96", usual(url, attributes)
+    )
+    look = """(() => {
+        const line = window.testHudRoot.querySelector('.types').getBoundingClientRect();
+        const names = [...window.testHudRoot.querySelectorAll('.types span')];
+        return {place: [line.left, line.top, line.right, line.bottom],
+            names: names.map(el => [el.innerText, getComputedStyle(el).color]),
+            count: window.testHudRoot.querySelectorAll('.types').length};
+    })()"""
+    own, status = hud.enemy.type, hud.enemy.battle_status
+    for width, mode in itertools.product((420, 840, 1180), (0, 1, 2)):
+        hud.resize(width)
+        case, places = (width, mode), []
+        hud.enemy.type = ["Fighting", "Electric"]
+        for status_now, stages in (("fighting", {}), ("brn", {}), ("brn", {"atk": -1})):
+            hud.enemy.battle_status, hud.enemy.stat_stages = status_now, stages
+            result = hud.draw(show_mainpkmn_in_reviewer=mode)
+            _check_layout((*case, status_now), result)
+            place = _run_javascript(hud.page, look)["place"]
+            sprite = next(p for p in result["parts"] if p["id"] == "PokeImage")
+            assert abs(sprite["left"] - place[2] - 10) < 0.5, (case, sprite, place)
+            places.append(place)
+        # The box of a condition is taller than text, which only shifts the line a little.
+        for place in places[1:]:
+            assert place[0::2] == places[0][0::2], (case, places)
+            assert abs(place[1] - places[0][1]) <= 6, (case, places)
+    _check_types_leave_room(hud)
+    _check_types_of_now(hud)
+    hud.resize(840)
+    for dark in (True, False):
+        _set_theme(dark)
+        for name in TYPES:
+            hud.enemy.type = [name.capitalize()]
+            hud.draw(show_mainpkmn_in_reviewer=1)
+            found = _run_javascript(hud.page, look)
+            color = _rgb(colors(dark)[f"word-{name}"])
+            assert found["names"] == [[name.capitalize(), color]], (dark, found)
+            assert found["count"] == 1, (dark, name, "only the wild one has them")
+    _set_theme(True)
+    hud.enemy.type, hud.enemy.battle_status = own, status
+    reviewer_obj.sprite_html = usual
+    hud.draw()
+    return len(TYPES)
+
+
 def _check_surroundings(hud):
     """Anki's language, its star and flag, and the note type leave the HUD alone."""
     hud.resize(840)
@@ -438,6 +612,50 @@ def _check_surroundings(hud):
     hud.draw(hud_styling=True)
 
 
+def _check_hide_key(hud):
+    """8 hides and shows the HUD, except while the player types an answer (#1332)."""
+    hud.draw(hud_styling=True)
+    _run_javascript(
+        hud.page,
+        """document.body.insertAdjacentHTML('beforeend', `<div id="fields">
+            <input id="typeans"><textarea></textarea><select><option>8</select>
+            <div contenteditable>text</div><div id="host"></div>
+            <input type="checkbox"><input type="button" value="Hint">
+            <button>Show</button></div>`);
+        document.getElementById('host').attachShadow({mode: 'open'}).innerHTML =
+            '<input>';""",
+    )
+    hud.view.focusProxy().setFocus()
+
+    def toggles(target):
+        """Press 8 with the focus on ``target``. Returns whether the HUD changed."""
+        shown = "Boolean(document.getElementById('ankimon-hud-host'))"
+        before = _run_javascript(hud.page, shown)
+        _run_javascript(
+            hud.page,
+            f"""document.activeElement.blur(); {target}?.focus(); window.pressed = 0;
+            document.addEventListener('keyup', () => window.pressed++, {{once: true}});""",
+        )
+        QTest.keyClick(hud.view.focusProxy(), Qt.Key.Key_8)
+        assert _wait_until(lambda: _run_javascript(hud.page, "window.pressed") == 1)
+        return _run_javascript(hud.page, shown) != before
+
+    field = "document.querySelector('#fields {}')".format
+    for target in (
+        field("#typeans"),
+        field("textarea"),
+        field("select"),
+        field("[contenteditable]"),
+        field("#host") + ".shadowRoot.firstChild",
+    ):
+        assert not toggles(target), (target, "typing an 8 changed the HUD")
+    assert _run_javascript(hud.page, field("#typeans") + ".value") == "8"
+    buttons = ("[type=checkbox]", "[type=button]", "button")
+    for target in ("null", *map(field, buttons)):
+        assert toggles(target) and toggles(target), (target, "8 did nothing")
+    _run_javascript(hud.page, "document.getElementById('fields').remove()")
+
+
 def _check_hp_changes(hud):
     """What a Pokémon lost or gained stands beside its HP and moves nothing."""
     look = """(() => {
@@ -447,7 +665,7 @@ def _check_hp_changes(hud):
         return {parts: all('.stats, .sprite, .value, .name-line > *, .bar').map(box),
                 changes: all('.change').map(el => [el.parentNode.id, el.textContent, box(el), box(el.parentNode)])};
     })()"""
-    set_changes = "window.__ankimonHud.hpChanges(['−130', '+112'], ['−9'])"
+    set_changes = "window.__ankimonHud.hpChanges(['-130', '+112'], ['-9'])"
     for layout in (0, 1, 2):
         for width in (1180, 840, 420):
             case = (layout, width)
@@ -461,13 +679,15 @@ def _check_hp_changes(hud):
             assert [side[0] for side in sides] == [layout > 0, True], (case, sides)
             shown = {name: (text, box, hp) for name, text, box, hp in after["changes"]}
             for name, i, text in (
-                ("myhp-display", 0, "−130+112"),
-                ("hp-display", 1, "−9"),
+                ("myhp-display", 0, "-130+112"),
+                ("hp-display", 1, "-9"),
             ):
                 assert (name in shown) == sides[i][1], (case, sides, shown)
                 if name not in shown:
                     continue
                 words, box, hp = shown[name]
+                # The battle messages are centered on the number without the change.
+                assert abs(sides[i][2] - (hp[0] + hp[2]) / 2) < 0.1, (case, sides, hp)
                 assert words == text and box[0] >= 0 and box[2] <= width, (case, shown)
                 # On the outer side of the number.
                 assert box[2] < hp[0] if i == 0 else box[0] > hp[2], (case, shown)
@@ -527,6 +747,55 @@ def _check_card_colors(hud):
     )
     _run_javascript(hud.page, "document.body.classList.remove('dark-type')")
     _run_javascript(hud.page, body % before)
+
+
+def _check_shiny_names(hud):
+    """A shiny Pokémon's name is in gold foil on the card's own color, and a star only
+    stands in for a name that is hidden."""
+    from Ankimon.pixel_theme import colors
+
+    look = """(() => {
+        const root = window.testHudRoot;
+        return ['#myname-display', '#name-display'].map(id => {
+            const line = root.querySelector(id), foil = line.querySelector('.foil');
+            const style = foil && getComputedStyle(foil), word = line.querySelector('.sr-only');
+            return {stars: line.querySelectorAll('svg').length, foil: foil && {
+                clip: style.webkitBackgroundClip, color: style.color,
+                gold: style.getPropertyValue('--shiny').trim(),
+                behind: getComputedStyle(foil.parentNode).backgroundColor,
+                word: [word.textContent, word.offsetWidth],
+                time: foil.getAnimations().map(glint => glint.startTime)}};
+        });
+    })()"""
+    body = "document.body.style.background = %r; window.__ankimonHud.hpChanges([], [])"
+    before = _run_javascript(hud.page, "document.body.style.background")
+    hud.resize(840)
+    for card, dark in (("rgb(255, 255, 255)", False), ("rgb(20, 20, 20)", True)):
+        _run_javascript(hud.page, body % card)
+        hud.draw(show_mainpkmn_in_reviewer=1)
+        for side in _run_javascript(hud.page, look):
+            foil = side["foil"]
+            assert side["stars"] == 0 and foil, (card, side)
+            # Drawing the HUD again doesn't start the glint over.
+            assert foil.pop("time") in ([], [0]), (card, side)
+            assert foil == {
+                "clip": "text",
+                "color": "rgba(0, 0, 0, 0)",
+                "gold": colors(dark)["shiny"],
+                "behind": card,
+                "word": ["Shiny ", 1],
+            }, (card, foil)
+    _run_javascript(hud.page, body % before)
+    for off, expected in (
+        ({"hud_player_shiny_indicator": False}, [(0, False), (0, True)]),
+        ({"hud_enemy_shiny_indicator": False}, [(0, True), (0, False)]),
+        ({"hud_pokemon_name": False}, [(1, False), (1, False)]),
+    ):
+        hud.draw(**off)
+        sides = _run_javascript(hud.page, look)
+        found = [(side["stars"], bool(side["foil"])) for side in sides]
+        assert found == expected, (off, found)
+        hud.draw(**dict.fromkeys(off, True))
 
 
 def _check_bar_heights(hud):
@@ -624,6 +893,136 @@ def _check_other_addons(page, view, visible_actions, live):
     settled(1400, 1)
     _run_javascript(page, grades % ("width:20%", 4))
     settled(1401, 1)
+
+
+# What Onigiri 2.0.6 does to the bar: one row of 64px, and every cell centered.
+_ONIGIRI_HEIGHT = """<style>
+    :root { --onigiri-reviewer-bottom-bar-height: 64px }
+    html, body { height: var(--onigiri-reviewer-bottom-bar-height) !important;
+        max-height: var(--onigiri-reviewer-bottom-bar-height) !important;
+        margin: 0 !important; overflow: hidden !important }
+    #outer { min-height: 64px !important; max-height: 64px !important;
+        height: 64px !important; overflow: hidden !important }
+</style>"""
+_ONIGIRI_ROW = """<style>
+    #outer > table { width: 100% !important; height: 100% !important }
+    #outer > table tr { display: flex !important; width: 100% !important;
+        height: 100% !important; min-height: 100% !important;
+        align-items: center !important; justify-content: space-between !important }
+    #innertable > tbody > tr { padding: 6px 0 18px }
+    #outer > table td { display: flex !important; align-items: center !important;
+        height: 100% !important }
+    #outer > table td:first-child { flex: 1 !important;
+        justify-content: flex-start !important; padding-left: 10px !important }
+    #outer > table td:last-child { flex: 1 !important;
+        justify-content: flex-end !important; padding-right: 10px !important }
+    #outer button { height: 40px; box-sizing: border-box; min-width: 80px !important }
+</style>"""
+
+
+def _check_onigiri(page, view, reviewer):
+    """Onigiri holds the bar at one row, so the second one was cut off. It also put
+    Show Answer 5px below the other buttons."""
+    from types import SimpleNamespace
+
+    calls = []
+    # Its own height comes after ours while the page loads, and again later.
+    bar = SimpleNamespace(
+        hidden=False,
+        maximumHeight=lambda: view.height(),
+        setFixedHeight=lambda height: (
+            calls.append(height),
+            view.resize(view.width(), height),
+        ),
+        adjustHeightToFit=lambda: calls.append("fit"),
+    )
+    reviewer.bottom = SimpleNamespace(web=bar)
+    buttons = """[...document.querySelectorAll('button')]
+        .map(b => [b.innerText.trim(), b.getBoundingClientRect()])
+        .filter(([, r]) => r.width)
+        .map(([name, r]) => [name, Math.round(r.top + r.height / 2),
+            r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth])"""
+
+    def load(style, width):
+        loaded = []
+        view.loadFinished.connect(loaded.append)
+        view.resize(width, 64)
+        view.setHtml(
+            style + '<center id="outer"><table id="innertable" cellspacing="0" '
+            'cellpadding="0"><tr><td class="stat"><button>Edit</button></td>'
+            '<td id="middle"><table cellpadding="0"><tr>'
+            '<td class="stat2" style="padding-top: 10px">'
+            '<button style="width: 360px">Show Answer</button></td></tr></table></td>'
+            '<td class="stat"><button>More</button></td></tr></table></center>'
+            "<script>window.asked = [];"
+            "function pycmd(command) { asked.push(command); }</script>"
+            + reviewer._bottomHTML()
+        )
+        assert _wait_until(lambda: bool(loaded)) and loaded[-1]
+
+    def settle(height):
+        """Answer the page's requests, as Anki does, until the bar keeps this height."""
+        calls.clear()
+
+        def answered():
+            for command in _run_javascript(page, "asked.splice(0)"):
+                assert reviewer._linkHandler(command)
+            return _run_javascript(page, "innerHeight") == height
+
+        def kept():
+            # A view that is not on screen reports its old height for a moment.
+            return answered() and (QTest.qWait(150) or answered())
+
+        assert _wait_until(kept), (height, calls, _run_javascript(page, buttons))
+        assert len(calls) < 10, ("the bar must not go back and forth", calls)
+        return _run_javascript(page, buttons)
+
+    ours = {"Flee", "Items", "Cycle Team"}
+    try:
+        load(_ONIGIRI_HEIGHT + _ONIGIRI_ROW, 1000)
+        shown = settle(64)
+        assert {center for _, center, _ in shown} == {32}, shown
+        assert all(inside for *_, inside in shown) and len(shown) == 6, shown
+        for width in (800, 700):
+            view.resize(width, view.height())
+            shown = settle(112)
+            assert all(inside for *_, inside in shown) and len(shown) == 6, shown
+            assert {c for name, c, _ in shown if name not in ours} == {32}, shown
+            assert {c for name, c, _ in shown if name in ours} == {84}, shown
+        # Anki shrinks a hidden bar to 1px and measures the page to show it again.
+        view.resize(700, 1)
+        assert _wait_until(lambda: _run_javascript(page, "innerHeight") == 1)
+        assert _run_javascript(page, "document.documentElement.offsetHeight") == 112
+        # Onigiri sets its height again, and a new page starts narrow.
+        view.resize(700, 64)
+        settle(112)
+        load(_ONIGIRI_HEIGHT + _ONIGIRI_ROW, 700)
+        shown = settle(112)
+        assert all(inside for *_, inside in shown), shown
+        view.resize(1000, view.height())
+        settle(64)
+        # Without its button style, the cells are Anki's. Only the height is held.
+        load(_ONIGIRI_HEIGHT, 700)
+        assert _wait_until(
+            lambda: any(c.startswith("ankimon_resize:") for c in _asked(page))
+        )
+        assert not _run_javascript(
+            page, "document.documentElement.classList.contains('ankimon-onigiri-row')"
+        )
+        # A bar that Anki or Onigiri hides stays hidden.
+        calls.clear()
+        bar.hidden = True
+        assert reviewer._linkHandler("ankimon_resize:112")
+        bar.hidden, bar.maximumHeight = False, lambda: 0
+        assert reviewer._linkHandler("ankimon_resize:112") and calls == []
+        bar.maximumHeight = lambda: 64
+        assert reviewer._linkHandler("ankimon_resize") and calls == ["fit"]
+    finally:
+        del reviewer.bottom
+
+
+def _asked(page):
+    return _run_javascript(page, "asked")
 
 
 def _check_bottom_actions(session, view):
@@ -797,6 +1196,7 @@ def _check_bottom_actions(session, view):
             assert current == normal
         assert visible_actions() == live
     _check_other_addons(page, view, visible_actions, live)
+    _check_onigiri(page, view, reviewer)
     assert not page.errors, page.errors
 
 
@@ -811,6 +1211,7 @@ def main():
             "gui.hud_hp_bars": True,
             "gui.hud_hp_text": True,
             "gui.hud_pokemon_name": True,
+            "gui.hud_enemy_type": True,
         },
     )
     from Ankimon.functions.pokemon_functions import find_experience_for_level
@@ -979,10 +1380,14 @@ def main():
     if len(sys.argv) > 1:
         assert view.grab().save(sys.argv[1]), "could not save screenshot"
     switches = _check_switches(hud)
+    conditions = _check_conditions(hud)
+    types = _check_types(hud)
     _check_surroundings(hud)
     _check_bar_heights(hud)
     _check_hp_changes(hud)
+    _check_hide_key(hud)
     _check_card_colors(hud)
+    _check_shiny_names(hud)
     _run_javascript(page, "window.__ankimonHud.clear()")
     assert _run_javascript(page, "window.__ankimonHud.battleLogPlace(220, 90)") == [
         0,
@@ -992,7 +1397,8 @@ def main():
     print(
         f"PASS: Chromium {qWebEngineChromiumVersion()}, Styling off in both themes "
         f"and recovery, {cases} HUD viewport/layout/theme/XP cases, {full_cases} with "
-        f"long names and every element, {switches} switches, 4 bar heights, live "
+        f"long names and every element, {switches} switches, {conditions} conditions in two "
+        f"styles, {types} types, 4 bar heights, live "
         "battle buttons"
     )
     view.close()

@@ -62,8 +62,8 @@ def test_opponent_dig_completes_on_correct_review():
         {"species": "Snorlax", "moves": ["splash"]},
         {"species": "Diglett", "moves": ["dig"]},
     )
-    # First review in the session uses the initial multiplier of 1.
-    review(driver, "again")
+    # The wild Pokemon does not attack after a correct answer.
+    review(driver, "good")
     turn, state, _ = review(driver, "again")
     assert turn["enemy_move"] == "dig"
     assert "dig" in state.opponent.active.volatile_status
@@ -85,7 +85,7 @@ def test_both_sides_finish_their_moves_and_the_picker_resumes():
         settings={"controls.allow_to_choose_moves": True},
     )
     driver.set_move("splash")
-    review(driver, "again")
+    review(driver, "good")
 
     driver.set_move("bounce")
     turn, state, _ = review(driver, "again")
@@ -113,7 +113,7 @@ def test_opponent_dig_ends_even_when_the_target_is_immune():
         {"species": "Rotom", "ability": "Levitate", "moves": ["splash"]},
         {"species": "Diglett", "moves": ["dig"]},
     )
-    review(driver, "again")
+    review(driver, "good")
     _, state, _ = review(driver, "again")
     assert "dig" in state.opponent.active.volatile_status
 
@@ -153,7 +153,7 @@ def test_leaf_guard_blocks_paralysis_only_while_sunny():
         {"species": "Jumpluff", "ability": "Leaf Guard", "moves": ["splash"]},
         {"species": "Arbok", "moves": ["glare"]},
     )
-    _, state, _ = review(driver, "again")
+    _, state, _ = review(driver, "good")
     state.weather = "sunnyday"
 
     turn, state, _ = review(driver, "again")
@@ -220,7 +220,7 @@ def test_team_switch_preserves_the_wild_pokemon_and_its_pending_move():
     from Ankimon.ankimon_profile_web.profile_data import ProfileData
     from Ankimon.functions.smart_move_selection import _build_state
 
-    _, state, _ = review(driver, "again")
+    _, state, _ = review(driver, "good")
     assert state.user.active.attack_boost == -1
     assert state.opponent.active.attack_boost == -1
     _, state, _ = review(driver, "again")

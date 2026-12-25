@@ -22,6 +22,8 @@ import types
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 _src = Path(__file__).parent.parent / "src"
 _orig_modules = {}
 
@@ -73,7 +75,9 @@ class FakeSettings:
             "gui.hud_pokemon_gen": True,
             "gui.hud_pokemon_lvl": True,
             "gui.hud_pokemon_name": True,
-            "gui.hud_status_badge": True,
+            "gui.hud_player_status_badge": True,
+            "gui.hud_enemy_status_badge": True,
+            "gui.hud_status_style": "box",
             "gui.hud_owned_indicator": True,
             "gui.hud_enemy_shiny_indicator": True,
             "gui.hud_player_shiny_indicator": True,
@@ -266,6 +270,7 @@ def test_hud_escapes_pokemon_display_data_but_preserves_generated_markup():
         assert "&lt;svg/onload=pycmd(2)&gt;" in html
         if styled:
             assert ">Poisoned</span>" in html
+            assert "--fill: var(--status-psn)" in html
             assert '<i class="up"></i>Atk ×2</span>' in html
         else:
             assert " | atk x2 |  | *POISONED</div>" in html
@@ -278,7 +283,6 @@ def test_hud_escapes_pokemon_display_data_but_preserves_generated_markup():
 import json  # noqa: E402
 import re  # noqa: E402
 
-import pytest  # noqa: E402
 
 
 def _last_hud_html(reviewer):
@@ -290,9 +294,16 @@ def _last_hud_html(reviewer):
     for call in reversed(reviewer.web.eval.call_args_list):
         js = str(call.args[0])
         start = js.find("})(")
-        if start != -1:
+        if start == -1:
+            continue
+        try:
             html, _ = json.JSONDecoder().raw_decode(js, start + len("})("))
-            return html
+        except json.JSONDecodeError:
+            # Every repaint is preceded by a shortcut-key listener — an IIFE
+            # closed by ``})();`` with no payload. When the cache skips the
+            # repaint, that listener is the only call left behind.
+            continue
+        return html
     raise AssertionError("no HUD repaint reached the webview")
 
 
@@ -323,8 +334,95 @@ def test_gender_symbol_follows_each_pokemon_name():
     mgr.update_life_bar(reviewer, 0, 0)
     html = _last_hud_html(reviewer)
 
-    assert _name_line(html, "name-display") == "#25 Snorunt ♀ Gen 1 Lv. 5"
-    assert _name_line(html, "myname-display") == "#1 Bulbasaur ♂ Gen 1 Lv. 5"
+    assert _name_line(html, "name-display") == "#25 Snorunt ♀ Gen 1 Lv 5"
+    assert _name_line(html, "myname-display") == "#1 Bulbasaur ♂ Gen 1 Lv 5"
+
+
+def _shiny_html(**settings):
+    mgr = _gender_manager("F")
+    mgr.enemy_pokemon.display_name = "<b>Snorunt</b>"
+    mgr.main_pokemon.shiny = mgr.enemy_pokemon.shiny = True
+    mgr.settings.values.update({f"gui.hud_{k}": v for k, v in settings.items()})
+    reviewer = MagicMock()
+    mgr.update_life_bar(reviewer, 0, 0)
+    return _last_hud_html(reviewer)
+
+
+def test_a_shiny_name_is_gold_without_a_star():
+    html = _shiny_html()
+    assert html.count('<b class="shiny">') == 2
+    assert '<span class="foil">&lt;b&gt;Snorunt&lt;/b&gt;</span>' in html
+    assert "<svg" not in html and "⭐" not in html
+    # The word is only there for screen readers.
+    assert html.count('<span class="sr-only">Shiny </span>') == 2
+
+
+def test_each_shiny_switch_turns_off_the_gold_of_its_side():
+    html = _shiny_html(enemy_shiny_indicator=False)
+    assert "<b>&lt;b&gt;Snorunt&lt;/b&gt;</b>" in html
+    assert '<span class="foil">Bulbasaur</span>' in html
+    html = _shiny_html(player_shiny_indicator=False)
+    assert "<b>Bulbasaur</b>" in html
+    assert html.count('class="foil"') == 1
+
+
+def test_a_star_says_shiny_when_no_gold_name_can():
+    html = _shiny_html(pokemon_name=False)
+    assert html.count('aria-label="Shiny"') == 2
+    assert "foil" not in html
+    plain = _shiny_html(styling=False)
+    assert plain.count("⭐") == 2
+    assert "foil" not in plain and "Lv 5" in plain
+
+
+def _xp_readout(mgr):
+    """The XP value and the bar's level (None without a bar), as painted."""
+    html = _painted(mgr)
+    value = re.search(r'id="xp-values"[^>]*>([^<]*)<', html).group(1)
+    bar = re.search(r'id="xp-bar" class="bar" style="--level: (\d+)%', html)
+    return value, bar and int(bar.group(1))
+
+
+def _level_100_manager(remove_level_cap=False):
+    _, mgr, _, _ = _manager()
+    mgr.main_pokemon.level = 100
+    mgr.main_pokemon.xp = 25
+    mgr.settings.values["misc.remove_level_cap"] = remove_level_cap
+    mgr.settings.values["gui.hud_xp_values"] = True
+    return mgr
+
+
+@pytest.mark.parametrize("styled", [True, False])
+@pytest.mark.parametrize("bar", [True, False])
+@pytest.mark.parametrize(
+    "level,remove_level_cap,capped",
+    [(100, False, True), (105, False, True), (99, False, False), (100, True, False)],
+)
+def test_xp_hud_shows_maxed_only_at_the_level_cap(
+    level, remove_level_cap, capped, bar, styled
+):
+    mgr = _level_100_manager(remove_level_cap)
+    mgr.main_pokemon.level = level
+    mgr.settings.values["gui.hud_xp_bar"] = bar
+    mgr.settings.values["gui.hud_styling"] = styled
+
+    usual = "25/100" if styled else "XP: 25/100"
+    percent = (100 if capped else 25) if bar and styled else None
+    assert _xp_readout(mgr) == ("All Maxed!" if capped else usual, percent)
+
+
+def test_toggling_remove_level_cap_repaints_a_level_100_hud():
+    """Nothing but the cap setting decides a level-100 Pokémon's XP readout,
+    so it has to reach the repaint cache key; otherwise the old readout and
+    bar stay on screen until HP or XP next happens to change."""
+    mgr = _level_100_manager()
+    for remove_level_cap, readout in (
+        (False, ("All Maxed!", 100)),
+        (True, ("25/100", 25)),
+        (False, ("All Maxed!", 100)),
+    ):
+        mgr.settings.values["misc.remove_level_cap"] = remove_level_cap
+        assert _xp_readout(mgr) == readout
 
 
 def test_gender_symbol_defaults_on_for_saves_without_the_key():
@@ -427,16 +525,26 @@ def _status_manager(main_status):
     return mgr
 
 
-def test_player_status_is_text_above_its_name():
+@pytest.mark.parametrize(
+    "style,look",
+    [
+        ("box", 'class="status box light" style="--fill: var(--status-psn)"'),
+        ("minimal", 'class="status"'),
+        # A value from a newer version, or none, is the default.
+        ("neon", 'class="status box light" style="--fill: var(--status-psn)"'),
+        (None, 'class="status box light" style="--fill: var(--status-psn)"'),
+    ],
+)
+def test_player_status_is_above_its_name(style, look):
     mgr = _status_manager("psn")
+    mgr.settings.values["gui.hud_status_style"] = style
     mgr.main_pokemon.to_engine_format = lambda: {"attack_boost": 2}
-    assert re.search(
-        r'<div id="main-details" class="side player"><div class="field">'
-        r'<div class="state"><span id="mypokestatus" class="status">Poisoned</span> '
-        r'<span class="boost"><i class="up"></i>Atk ×2</span> </div></div>'
-        r'<div class="stats"><div class="info"><div id="myname-display"',
-        _painted(mgr),
-    )
+    assert (
+        '<div id="main-details" class="side player"><div class="field">'
+        f'<div class="state"><span id="mypokestatus" {look}>Poisoned</span> '
+        '<span class="boost"><i class="up"></i>Atk ×2</span> </div></div>'
+        '<div class="stats"><div class="info"><div id="myname-display"'
+    ) in _painted(mgr)
 
 
 def test_player_status_shows_fainted_at_zero_hp():
@@ -458,10 +566,29 @@ def test_player_status_hidden_without_a_condition(status):
     assert '<div id="myname-display"' in html
 
 
-def test_player_status_respects_the_badge_toggle():
+@pytest.mark.parametrize("styled", [True, False])
+@pytest.mark.parametrize("mine", [True, False])
+@pytest.mark.parametrize("wild", [True, False])
+def test_each_side_has_its_own_status_switch(styled, mine, wild):
     mgr = _status_manager("psn")
-    mgr.settings.values["gui.hud_status_badge"] = False
-    assert "mypokestatus" not in _painted(mgr)
+    mgr.enemy_pokemon.battle_status = "brn"
+    mgr.settings.values["gui.hud_styling"] = styled
+    mgr.settings.values["gui.hud_player_status_badge"] = mine
+    mgr.settings.values["gui.hud_enemy_status_badge"] = wild
+    html = _painted(mgr).lower()
+    assert ("poisoned" in html) is mine
+    assert ("burned" in html) is wild
+
+
+def test_plain_boosts_go_with_the_status_of_their_side():
+    """With Styling off, the switch also stands for the stat multipliers."""
+    mgr = _status_manager("")
+    mgr.main_pokemon.to_engine_format = lambda: {"attack_boost": 2}
+    mgr.enemy_pokemon.to_engine_format = lambda: {"defense_boost": 2}
+    mgr.settings.values["gui.hud_styling"] = False
+    mgr.settings.values["gui.hud_enemy_status_badge"] = False
+    html = _painted(mgr)
+    assert "atk x2" in html and "def x2" not in html
 
 
 def test_nothing_says_that_the_wild_pokemon_is_battling():
@@ -471,6 +598,105 @@ def test_nothing_says_that_the_wild_pokemon_is_battling():
         mgr.settings.values["gui.hud_styling"] = styled
         html = _painted(mgr)
         assert "battling" not in html.lower() and "pokestatus" not in html
+
+
+# ---------------------------------------------------------------------------
+# The wild Pokémon's types (gui.hud_enemy_type)
+# ---------------------------------------------------------------------------
+
+
+def _type_manager(*types):
+    _, mgr, _, _ = _manager()
+    mgr.settings.values["gui.show_mainpkmn_in_reviewer"] = 1
+    mgr.settings.values["gui.hud_enemy_type"] = True
+    mgr.enemy_pokemon.type = list(types)
+    mgr.main_pokemon.type = ["Electric"]
+    return mgr
+
+
+def test_wild_types_stand_before_its_condition():
+    mgr = _type_manager("Fire", "Flying")
+    mgr.enemy_pokemon.battle_status = "psn"
+    assert (
+        '<div class="state"><span class="types">'
+        '<span style="--type: var(--word-fire)">Fire</span> '
+        '<span style="--type: var(--word-flying)">Flying</span></span> '
+        '<span id="pokestatus"'
+    ) in _painted(mgr)
+
+
+def _plain_line(mgr):
+    html = _painted(mgr)
+    assert "Electric" not in html, "only the wild one's types are shown"
+    line = re.search(r'<div id="name-display".*?</div>', html).group()
+    return " ".join(re.sub(r"<[^>]*>", "", line).split())
+
+
+def test_plain_types_have_dashes_around_them():
+    mgr = _type_manager("Fire", "Flying")
+    mgr.settings.values["gui.hud_styling"] = False
+    assert _plain_line(mgr).endswith("Lv 5 - Fire/Flying")
+    mgr._ownership_cache[mgr.enemy_pokemon.id] = True
+    mgr.enemy_pokemon.battle_status = "brn"
+    assert _plain_line(mgr).endswith("Lv 5 - Fire/Flying - [CAPTURED] | *BURNED")
+    mgr.settings.values["gui.hud_enemy_type"] = False
+    assert _plain_line(mgr).endswith("Lv 5 [CAPTURED] | *BURNED")
+
+
+def test_plain_types_alone_start_without_a_dash():
+    mgr = _type_manager("Fire")
+    mgr.settings.values["gui.hud_styling"] = False
+    for part in ("id", "gen", "lvl", "name", "gender"):
+        mgr.settings.values[f"gui.hud_pokemon_{part}"] = False
+    assert _plain_line(mgr) == "Fire"
+
+
+@pytest.mark.parametrize("styled", [True, False])
+def test_the_types_show_only_when_switched_on(styled):
+    mgr = _type_manager("Fire")
+    mgr.settings.values["gui.hud_styling"] = styled
+    html = _painted(mgr)
+    assert "Fire" in html and "Electric" not in html
+    del mgr.settings.values["gui.hud_enemy_type"]  # Off by default.
+    assert "Fire" not in _painted(mgr)
+
+
+# A save or an engine can hold types that the game doesn't have.
+@pytest.mark.parametrize("types", [None, "Fire", 7, [], [None], ["typeless"], ["<b>"]])
+def test_an_unknown_type_leaves_no_gap(types):
+    mgr = _type_manager()
+    mgr.enemy_pokemon.type = types
+    html = _painted(mgr)
+    assert 'class="types"' not in html and 'class="state"' not in html
+
+
+def test_a_type_that_changes_in_battle_repaints_the_hud(monkeypatch):
+    """The engine knows the types of now. The Pokémon keeps its own for the collection."""
+    mgr = _type_manager("Water", "Dark")
+    now = types.SimpleNamespace(new_state=None)
+    loop = types.SimpleNamespace(_state=now)
+    hooks = types.SimpleNamespace(
+        current_wild_types=lambda state, wild: state or wild.type
+    )
+    monkeypatch.setitem(sys.modules, "Ankimon.battle_loop", loop)
+    monkeypatch.setitem(sys.modules, "Ankimon.poke_engine_hooks", hooks)
+    assert "Water" in _painted(mgr)
+    now.new_state = ["ice"]
+    html = _painted(mgr)
+    assert "Ice" in html and "Water" not in html
+    assert mgr.enemy_pokemon.type == ["Water", "Dark"]
+
+
+def test_plain_types_alone_bring_no_boosts():
+    """Without a name line there are none, as in the styled HUD."""
+    mgr = _type_manager("Fire")
+    mgr.enemy_pokemon.to_engine_format = lambda: {"attack_boost": -1}
+    mgr.settings.values["gui.hud_styling"] = False
+    assert "atk" in _painted(mgr)
+    for part in ("id", "gen", "lvl", "name", "gender"):
+        mgr.settings.values[f"gui.hud_pokemon_{part}"] = False
+    html = _painted(mgr)
+    assert "Fire" in html and "atk" not in html
 
 
 # ---------------------------------------------------------------------------
@@ -510,10 +736,18 @@ def test_xp_strip_has_an_empty_bar_when_there_is_no_xp_to_gain():
 
 
 @pytest.mark.parametrize(
-    "key,value", [("gui.xp_bar_location", 1), ("gui.review_hp_bar_thickness", 5)]
+    "key,value",
+    [
+        ("gui.xp_bar_location", 1),
+        ("gui.review_hp_bar_thickness", 5),
+        ("gui.hud_status_style", "minimal"),
+        ("gui.hud_player_status_badge", False),
+        ("gui.hud_enemy_status_badge", False),
+    ],
 )
 def test_a_new_look_from_settings_repaints_the_hud(key, value):
-    _, mgr, _, _ = _manager()
+    mgr = _status_manager("psn")
+    mgr.enemy_pokemon.battle_status = "brn"
     before = _painted(mgr)
     mgr.settings.values[key] = value
     assert _painted(mgr) != before

@@ -143,6 +143,8 @@ class ConnectionWrapper:
     def __init__(self, conn, db_mgr=None):
         self._conn = conn
         self._disable_commit = False
+        # Each Pokémon's moves before its first reward in a mobile transaction.
+        self._moves_before_rewards = None
         self._db_mgr = db_mgr
         self._db_path = db_mgr.db_path if db_mgr is not None else None
         self._txn_depth = 0
@@ -1946,6 +1948,23 @@ class AnkimonDB:
             pokemon_data = dict(pokemon_data, evo_condition=saved)
         return pokemon_data
 
+    def _carry_move_locks(self, cursor, pokemon_data):
+        """Keep the saved move locks and undo data when a record lacks them.
+
+        Runs first of the carries: write intent is taken before the read, so no
+        lock set by another writer can slip in between.
+        """
+        from ..functions.move_locks import carry
+
+        cursor.execute("UPDATE captured_pokemon SET data = data WHERE 0")
+        cursor.execute(
+            "SELECT data FROM captured_pokemon WHERE individual_id = ?",
+            (pokemon_data.get("individual_id"),),
+        )
+        row = cursor.fetchone()
+        stored = self._deobfuscate(row["data"]) if row else None
+        return carry(stored, pokemon_data) if isinstance(stored, dict) else pokemon_data
+
     def save_pokemon(
         self, pokemon_data: Dict[str, Any], *, accept_monthly_challenge=False
     ):
@@ -1964,6 +1983,7 @@ class AnkimonDB:
         cursor = conn.cursor()
 
         try:
+            pokemon_data = self._carry_move_locks(cursor, pokemon_data)
             pokemon_data = self._carry_evo_condition(cursor, pokemon_data)
             pokemon_data = self._carry_rest_clock(cursor, pokemon_data)
             obfuscated_data = self._obfuscate(pokemon_data)
@@ -2096,13 +2116,19 @@ class AnkimonDB:
         attacks: List[str],
         *,
         expected_db_identity: Optional[tuple] = None,
+        automatic: bool = False,
+        before: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Patch moves on an existing, unchanged species/moveset after a dialog.
 
         Return the updated record, or None if the recipient disappeared, evolved,
-        or had its moves edited. Preserve every other current field and is_main.
+        or had its moves edited. Preserve every other current field and is_main,
+        except that locks have to fit the new moves (see move_locks.change_moves).
+        ``automatic`` means that nobody was asked, so the player can take it back.
         Own only the transaction started here; a caller's transaction stays open.
         """
+        from ..functions.move_locks import change_moves
+
         if (
             not individual_id
             or str(expected_pokemon.get("individual_id")) != str(individual_id)
@@ -2163,7 +2189,9 @@ class AnkimonDB:
                         and isinstance(stored_attacks, list)
                         and all(isinstance(move, str) for move in stored_attacks)
                     ):
-                        current["attacks"] = list(attacks)
+                        change_moves(
+                            current, attacks, automatic=automatic, before=before
+                        )
                         cursor.execute(
                             "UPDATE captured_pokemon SET data = ? WHERE individual_id = ?",
                             (self._obfuscate(current), individual_id),
@@ -2304,16 +2332,20 @@ class AnkimonDB:
 
         # You passed all the checks. Full steam ahead!
         # Replace the row in-place
-        cursor.execute(
-            """
-            UPDATE captured_pokemon
-            SET individual_id = ?, is_main = ?, data = ?
-            WHERE individual_id = ?
-            """,
-            (new_individual_id, is_main, obfuscated_data, old_individual_id),
-        )
-
-        conn.commit()
+        try:
+            cursor.execute(
+                """
+                UPDATE captured_pokemon
+                SET individual_id = ?, is_main = ?, data = ?
+                WHERE individual_id = ?
+                """,
+                (new_individual_id, is_main, obfuscated_data, old_individual_id),
+            )
+            conn.commit()
+        except Exception:
+            # A swap left pending would be saved by the next unrelated commit.
+            conn.rollback()
+            raise
         self._clear_reviewer_ownership_cache()
         replaced = cursor.rowcount > 0
         # Trades acquire the incoming species just like a catch. Record it now
@@ -2412,6 +2444,7 @@ class AnkimonDB:
         try:
             cursor.execute(f"SAVEPOINT {savepoint}")
             savepoint_active = True
+            pokemon_data = self._carry_move_locks(cursor, pokemon_data)
             pokemon_data = self._carry_evo_condition(cursor, pokemon_data)
             pokemon_data = self._carry_rest_clock(cursor, pokemon_data)
             obfuscated_data = self._obfuscate(pokemon_data)
@@ -4032,10 +4065,10 @@ class AnkimonDB:
         """The animation to show next in every section of the updater.
 
         ``animations`` names the sections that each one may play in, the one it was
-        made for first, and ``openings`` the one that a section starts with. After
-        that, those that have never played come first, at random, the section's own
-        before its guests. Then it is the one whose last turn is the longest ago, no
-        matter in which section it was.
+        made for first, and ``openings`` the one that a section starts with. No other
+        section shows that one before. After it, those that have never played come
+        first, at random, the section's own before its guests. Then it is the one
+        whose last turn is the longest ago, no matter in which section it was.
         """
         with self._get_connection() as conn:
             conn.executemany(
@@ -4050,10 +4083,16 @@ class AnkimonDB:
         ).fetchall()
         upcoming = {}
         for section in {place for places in animations.values() for place in places}:
-            mine = [row for row in rows if section in animations.get(row["name"], ())]
+            opening = openings.get(section)
+            kept = set(openings.values()) - {opening}
+            mine = [
+                row
+                for row in rows
+                if section in animations.get(row["name"], ())
+                and not (row["name"] in kept and row["last_used"] is None)
+            ]
             fresh = [row["name"] for row in mine if row["last_used"] is None]
             own = [name for name in fresh if animations[name][0] == section]
-            opening = openings.get(section)
             upcoming[section] = (
                 opening if opening in fresh else [*own, *fresh, mine[0]["name"]][0]
             )
@@ -4149,7 +4188,9 @@ class AnkimonDB:
                 "SELECT id, individual_id, pokemon_id, move FROM pending_mobile_moves ORDER BY id"
             ).fetchall()
 
-    def settle_mobile_moves(self, rows, pokemon, attacks, *, expected_db_identity):
+    def settle_mobile_moves(
+        self, rows, pokemon, attacks, *, expected_db_identity, automatic=False
+    ):
         """Consume exactly the offered choices together with any moveset change.
 
         None for attacks means the offers were declined or no longer apply.
@@ -4171,6 +4212,7 @@ class AnkimonDB:
                         pokemon,
                         attacks,
                         expected_db_identity=expected_db_identity,
+                        automatic=automatic,
                     )
                     if updated is None:
                         return False

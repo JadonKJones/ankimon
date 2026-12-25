@@ -7,6 +7,10 @@
 	const HUES = ['flying', 'grass', 'fire', 'water', 'fairy', 'steel', 'ghost'];
 	const FOLDS = [36, 28, 20, 12, 8];  // Width of half the curtain, from closed to open.
 	const still = matchMedia('(prefers-reduced-motion: reduce)');
+	// Where the panels are so narrow that the date needs the booth's place, it stands under the rows.
+	const narrow = matchMedia('(min-width: 536px) and (max-width: 629px), (min-width: 761px) and (max-width: 839px)');
+	const place = ({ element }) => (narrow.matches ? document.querySelector('.update-content') : document.getElementById('new-sprites-title').parentElement).append(element);
+	narrow.addEventListener('change', () => { if (room) place(room); });
 	let room = null;
 	let files = [];
 
@@ -22,7 +26,7 @@
 			<svg class="fitting-shirt" viewBox="0 0 36 17" shape-rendering="crispEdges">${RAIL}${shirt('fairy', 12)}</svg>
 			<img alt=""><i class="fitting-curtain"></i><i class="fitting-curtain"></i></div>
 			${'<i class="fitting-bulb"></i>'.repeat(10)}`;
-		document.getElementById('new-sprites-title').parentElement.append(element);
+		place({ element });
 		const all = (selector) => [...element.querySelectorAll(selector)];
 		all('.fitting-bulb').forEach((bulb, n) => { bulb.style.cssText = `--n: ${n}; --row: ${n >> 1}`; });
 		return { element, curtains: all('.fitting-curtain'), bulbs: all('.fitting-bulb'), open: false, asked: '', next: null };
@@ -99,10 +103,10 @@
 		const { element, bulbs } = room;
 		element.dataset.phase = phase;
 		if (phase === 'checking') element.style.setProperty('--shirt', Math.floor((percent || 0) / 10));
-		if (phase !== 'failed') {
-			const lit = phase === 'done' ? 10 : phase === 'installing' ? Math.floor((percent || 0) / 10) : 0;
-			bulbs.forEach((bulb, n) => bulb.classList.toggle('on', n < lit));
-		}
+		// The bar still knows how far a failed update came.
+		const reached = phase === 'done' ? 100 : phase === 'installing' ? percent || 0
+			: phase === 'failed' ? document.querySelector('#update-progress progress').value : 0;
+		bulbs.forEach((bulb, n) => bulb.classList.toggle('on', n < Math.floor(reached / 10)));
 		const picture = (path) => (path ? { look: 'picture', path } : { look: 'hanger' });
 		if (phase === 'checking') ask(room, { look: 'clothes', stay: true });
 		else if (phase === 'installing') {

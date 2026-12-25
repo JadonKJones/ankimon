@@ -58,6 +58,8 @@ body {
     color: var(--text-bright);
 }
 .trainer-name:hover { color: var(--value); }
+/* A long name leaves no room for the cursor beside it, so it gets the line of a tab. */
+.trainer-name:focus-visible { outline: none; box-shadow: 0 2px 0 var(--cursor); }
 /* The same height as the name, so that nothing moves. */
 [data-part="name"] input { display: block; margin-block: -4px -5px; font-weight: 600; text-align: inherit; }
 [data-part="league"] { font-size: 0.88rem; color: var(--text-muted); }
@@ -72,7 +74,6 @@ body {
     white-space: nowrap;
     color: var(--text-muted);
 }
-.progress .px-meter { height: 8px; }  /* High enough for the steps at its ends */
 .progress b { font-size: 0.98rem; font-weight: 600; color: var(--text-bright); }
 .trainer-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
@@ -153,7 +154,7 @@ body {
    width and still has space on the right. */
 .badge { gap: 6px; width: calc(100% + 6px); min-height: 42px; padding: 3px 4px 3px 6px; font-size: 0.82rem; }
 [data-part="team"] .mon { cursor: pointer; }
-.label { min-width: 0; }
+.label { position: relative; min-width: 0; }
 .label b { display: block; font-weight: 600; overflow-wrap: break-word; color: var(--text-bright); }
 .label .short { white-space: nowrap; }
 .label small { display: block; font-size: 0.78rem; white-space: nowrap; color: var(--text-muted); }
@@ -168,17 +169,8 @@ body {
 [data-part="unearned"] img { filter: grayscale(1) contrast(0.4); opacity: 0.5; }
 [data-part="unearned"] b { font-weight: 450; color: var(--text-muted); }
 
-/* Gold frames only what leads to another page, which is Manage. Everything else looks
-   the same for the keyboard as under the mouse. The chosen sprite has a fill of its
-   own, so there the keyboard adds a blue line. */
-.trainer-name:focus-visible { outline: none; color: var(--value); }
-.px-button:focus-visible:not([data-action="team"]) { --line: var(--line-hover); color: var(--text-active, white); }
-.px-field:is(:focus-visible, :focus-within, [aria-expanded="true"]):not([aria-invalid="true"]) { --line: var(--line-hover); }
-.px-tile:focus-visible { box-shadow: none; }
-.sprite[aria-pressed="true"]:focus-visible { box-shadow: inset 0 0 0 2px var(--line-hover); }
-
 /* The arrow keys take the highlight away from a mouse that isn't moving. */
-.using-keys .px-tile:hover:not(:focus-visible, [aria-pressed="true"]) { background: none; }
+.using-keys .px-tile:hover:not(:focus-visible, .chosen) { background: none; }
 
 /* A Pokémon hops while the cursor is on it, like in the party menu. */
 :is(body:not(.using-keys) .mon:hover, .mon:focus-visible) img { animation: hop 0.5s steps(1) infinite; }
@@ -186,7 +178,7 @@ body {
 .just-caught { animation: just-caught 0.8s steps(1) 4; }
 @keyframes just-caught { 0% { background: var(--selection); } 50% { background: none; } }
 .changed { animation: changed 0.4s steps(1) 3; }
-@keyframes changed { 0% { color: var(--value); } 50% { color: var(--text-bright); } }
+@keyframes changed { 0% { color: var(--text-muted); } 50% { color: var(--text-bright); } }
 
 #profile-help {
     position: relative;
@@ -226,7 +218,7 @@ body {
     gap: 12px;
     width: min(900px, 94vw);
     height: min(640px, 92vh);
-    padding: 4px 10px;
+    padding: 12px 16px 14px;
 }
 .chooser-head { display: flex; align-items: center; gap: 14px; }
 .chooser-head h2 { font-size: 1.2rem; color: var(--text-bright); }
@@ -256,15 +248,6 @@ body {
 .sprite img { width: 80px; height: 80px; margin-bottom: 6px; object-fit: contain; image-rendering: pixelated; }
 .sprite b { font-size: 0.86rem; font-weight: 550; color: var(--text-bright); }
 .sprite small { margin-top: 2px; font-size: 0.76rem; color: var(--text-muted); }
-.sprite[aria-pressed="true"] { background: var(--tile-on, #22405f); }
-.sprite[aria-pressed="true"]::after {
-    content: "✓";
-    position: absolute;
-    top: 6px;
-    right: 9px;
-    font-weight: 700;
-    color: var(--tick, var(--cursor));
-}
 #sprite-empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 14px; }
 
 /* Without sprites, names move into the space and the Sprite button remains. */
@@ -349,7 +332,7 @@ body {
     .friends .mon { flex-direction: column; justify-content: end; gap: 0; text-align: center; }
     #profile-help { gap: 12px; padding: 2px 4px; font-size: 0.94rem; }
     #profile-help img { width: 29px; height: 29px; }
-    .chooser { padding: 0 2px; }
+    .chooser { padding-inline: 4px; }
     #sprite-grid { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {

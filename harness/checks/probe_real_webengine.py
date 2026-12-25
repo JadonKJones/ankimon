@@ -241,7 +241,7 @@ def _check_settings_menu(page, settings):
     assert _wait_until(lambda: _run_javascript(page, f"Boolean({eevee})"))
     picked = _run_javascript(page, wishlist)
     assert picked == ["Remove Pikachu (#25)", "Add"], picked
-    _run_javascript(page, "document.querySelector('.wishlist-modal-close').click()")
+    _run_javascript(page, "document.querySelector('.wishlist-modal-header button').click()")
     _run_javascript(page, "document.getElementById('discard-btn').click()")
 
 
@@ -327,14 +327,125 @@ def _check_settings_hud_picture(page):
         "help": "Current and full HP as numbers.",
         "dimmed": ["gui.hud_hp_text"] * 2,
         "plain": True,
-        "grouped": 17,
+        "grouped": 21,
         "after": True,
-        "total": 16,  # Styling has no place of its own.
+        "total": 20,  # Styling has no place of its own.
+    }, result
+    # A shiny Pokémon's name loses its gold there, but it doesn't disappear.
+    result = _run_javascript(
+        page,
+        """
+        (() => {
+            const marks = key => Array.from(document.querySelectorAll(`.hud-picture i[data-part="gui.${key}"]`));
+            const [mark] = marks('hud_player_shiny_indicator');
+            const look = () => [mark.classList.contains('off'), getComputedStyle(mark).backdropFilter.startsWith('grayscale(1)')];
+            const over = marks('hud_pokemon_name').some(name => name.style.cssText === mark.style.cssText);
+            const before = look();
+            document.querySelector('.setting-chip[data-key="gui.hud_player_shiny_indicator"]').click();
+            const off = look();
+            document.querySelector('#discard-btn').click();
+            return {over, before, off};
+        })()
+        """,
+    )
+    assert result == {
+        "over": True,
+        "before": [False, False],
+        "off": [False, True],
+    }, result
+    # Battle Log stands for the moves and the effects, and both need it.
+    result = _run_javascript(
+        page,
+        """
+        (() => {
+            const chip = name => document.querySelector(`.setting-chip[data-key="gui.${name}"]`);
+            const marks = state => Array.from(document.querySelectorAll('.hud-picture i.' + state));
+            const places = list => [...new Set(list.map(mark => mark.style.cssText))].sort();
+            const outlined = name => {
+                chip(name).focus();
+                const found = places(marks('hot'));
+                chip(name).blur();
+                return found;
+            };
+            const [log, moves, effects] = ['reviewer_text_message_box', 'battle_log_moves', 'battle_log_effects'];
+            const whole = outlined(log);
+            const parts = [outlined(moves), outlined(effects)];
+            const split = JSON.stringify(parts.flat().sort()) === JSON.stringify(whole);
+            const on = name => chip(name).classList.contains('active');
+            const blocked = name => chip(name).getAttribute('aria-disabled');
+            chip(moves).click();
+            const movesOff = [on(moves), on(effects), places(marks('off').filter(m => m.dataset.part === 'gui.battle_log_moves')).length];
+            chip(log).click();
+            const needs = [blocked(moves), blocked(effects)];
+            chip(effects).click();
+            const kept = on(effects);
+            const toast = document.getElementById('toast').textContent;
+            chip(log).click();
+            const again = [blocked(moves), blocked(effects)];
+            document.querySelector('#discard-btn').click();
+            return {counts: [whole.length, ...parts.map(part => part.length)], split, movesOff, needs, kept, toast, again,
+                back: on(moves)};
+        })()
+        """,
+    )
+    assert result == {
+        "counts": [4, 2, 2],  # Both Pokémon have a move and an HP change.
+        "split": True,
+        "movesOff": [False, True, 2],
+        "needs": ["true", "true"],
+        "kept": True,
+        "toast": "Please enable Battle Log to show effects",
+        "again": ["false", "false"],
+        "back": True,
+    }, result
+    # Status style changes the picture, and each side's switch marks its own box or text.
+    result = _run_javascript(
+        page,
+        """
+        (() => {
+            const chip = key => document.querySelector(`.setting-chip[data-key="gui.${key}"]`);
+            const row = document.querySelector('.setting-row[data-key="gui.hud_status_style"]');
+            const picture = document.querySelector('.hud-picture');
+            const image = () => getComputedStyle(picture).backgroundImage.match(/hud-preview[a-z-]*/)[0];
+            const shown = side => {
+                chip(`hud_${side}_status_badge`).focus();
+                const found = Array.from(picture.querySelectorAll('i.hot'))
+                    .filter(mark => mark.getClientRects().length)
+                    .map(mark => [mark.classList[0], mark.offsetLeft < picture.clientWidth / 2 ? 'left' : 'right'].join(' '));
+                chip(`hud_${side}_status_badge`).blur();
+                return found.join();
+            };
+            const look = () => [row.querySelector('select').value, image(), shown('player'), shown('enemy')];
+            const next = () => row.querySelector('.step-next').click();
+            const box = look();
+            next();
+            const minimal = look();
+            chip('hud_enemy_status_badge').click();
+            const off = Array.from(picture.querySelectorAll('i.off.minimal'), mark => mark.dataset.part);
+            chip('hud_styling').click();
+            next();
+            row.querySelector('.setting-label').click();
+            const plain = [row.querySelector('select').value, image(), row.classList.contains('unavailable'), row.querySelector('.step-next').disabled];
+            chip('hud_styling').click();
+            next();
+            const back = [row.querySelector('select').value, row.classList.contains('unavailable')];
+            document.querySelector('#discard-btn').click();
+            return {box, minimal, off, plain, back};
+        })()
+        """,
+    )
+    assert result == {
+        "box": ["box", "hud-preview", "box left", "box right"],
+        "minimal": ["minimal", "hud-preview-minimal", "minimal left", "minimal right"],
+        # Enemy Type is off by default.
+        "off": ["gui.hud_enemy_type", "gui.hud_enemy_status_badge"],
+        "plain": ["minimal", "hud-preview-plain", True, True],
+        "back": ["box", False],
     }, result
     _run_javascript(
         page,
         """
-        window.hudImages = ['hud-preview.png', 'hud-preview-plain.png'].map(name => {
+        window.hudImages = ['hud-preview.png', 'hud-preview-minimal.png', 'hud-preview-plain.png'].map(name => {
             const image = new Image();
             image.src = name;
             return image;
@@ -343,7 +454,8 @@ def _check_settings_hud_picture(page):
     )
     assert _wait_until(
         lambda: _run_javascript(
-            page, "window.hudImages.every(image => image.naturalWidth === 1800)"
+            page,
+            "window.hudImages.every(image => image.naturalWidth === 1800 && image.naturalHeight === 300)",
         )
     )
 
@@ -462,7 +574,7 @@ def _check_settings_search(page):
                 return Array.from(document.querySelectorAll('.setting-row:not(.hidden)'), row => row.dataset.key);
             };
             const queries = ['how do I mute the game?', 'volmue', 'earn more money', 'use on iphone',
-                'the popup covers my card', 'Battle Log Position', 'qqqq'];
+                'the popup covers my card', 'learn new moves automatically', 'Battle Log Position', 'qqqq'];
             const found = Object.fromEntries(queries.map(query => [query, find(query)]));
             find('');
             return found;
@@ -475,6 +587,7 @@ def _check_settings_search(page):
         "earn more money": "trainer.cash_reward_amount",
         "use on iphone": "mobile.enabled",
         "the popup covers my card": "gui.battle_log_position",
+        "learn new moves automatically": "battle.auto_move_replacement",
     }
     for query, key in expected.items():
         assert key in found[query] and len(found[query]) <= 6, (query, found[query])
@@ -607,6 +720,13 @@ def _check_auto_catch_scope(page, settings):
     assert settings.get("battle.automatic_battle") == 3
     mode.setCurrentIndex(mode.findData(3))
     assert scope.isVisible() and scope.currentData() == "history"
+    # Plain text has no boxes, so Styling off leaves no style to choose.
+    style = native.input_widgets["gui.hud_status_style"]
+    styling = native.input_widgets["gui.hud_styling"]
+    assert style.isEnabled() and style.currentData() == "box"
+    for on in (0, 1):
+        styling.button(on).click()
+        assert style.isEnabled() == bool(on), on
     native.close()
 
 
@@ -665,6 +785,41 @@ def _check_reviewer_buttons(page, settings):
     native.close()
 
 
+def _check_move_replacement(page, settings):
+    """Save the opt-in through the web switch and check the native setting."""
+    from Ankimon.singletons import get_settings_window
+
+    key = "battle.auto_move_replacement"
+    assert settings.get(key) is False
+    switched = _run_javascript(
+        page,
+        """
+        (() => {
+            const search = document.getElementById('settings-search');
+            search.value = 'Move Replacement';
+            search.dispatchEvent(new Event('input', {bubbles: true}));
+            const row = document.querySelector('[data-key="battle.auto_move_replacement"]');
+            if (!row?.getClientRects().length) return null;
+            const toggle = row.querySelector('.setting-toggle');
+            const initial = toggle.getAttribute('aria-checked');
+            row.querySelector('.setting-label').click();
+            const switched = toggle.getAttribute('aria-checked');
+            document.getElementById('save-btn').click();
+            return [initial, switched];
+        })()
+        """,
+    )
+    assert switched == ["false", "true"], switched
+    assert _wait_for_saved(page)
+    assert settings.load_config()[key] is True
+    native = get_settings_window()
+    native.show_window()
+    native.search_bar.setText("Move Replacement")
+    assert native.input_widgets[key].button(1).isVisible()
+    assert native.input_widgets[key].checkedId() == 1
+    native.close()
+
+
 def _check_mobile_companion_names(window, db):
     from Ankimon.ankimon_items_web.shop_obj import SCREEN_MOBILE
     from harness.fixtures import build_pokemon
@@ -692,7 +847,7 @@ def _check_mobile_companion_names(window, db):
             return {{
                 grid: names('.team-name'),
                 picker: names('.replay-member-name'),
-                selected: names('.active-selected .replay-member-name'),
+                selected: names('.chosen .replay-member-name'),
             }};
         }})()
     """,
@@ -768,6 +923,18 @@ def _check_ankidex(window, settings):
     )
     assert dragged == [], dragged
 
+    # The tabs for seen and unseen ones show a silhouette, although Pikachu is caught.
+    silhouettes = run(
+        """
+        ['caught', 'seen', 'unseen'].map(status => {
+            tell('', '', '25', status);
+            const { filter, opacity } = getComputedStyle(document.getElementById('dialogue-sprite'));
+            return [filter !== 'none', Number(opacity)];
+        })
+        """
+    )
+    assert silhouettes == [[False, 1], [True, 0.38], [True, 0.13]], silhouettes
+
     # `current` is where the pointer was last. Only the chosen tile keeps a fill.
     fill = run(
         """
@@ -798,6 +965,10 @@ def _check_ankidex(window, settings):
     )
     assert fossil["mark"] == "Fossil" and fossil["tab"] == "catch", fossil
     assert "Helix Fossil" in fossil["item"] and fossil["tile"] == "fossil", fossil
+    halves = run(
+        "selectPokemon(882); document.getElementById('source-item').textContent"
+    )
+    assert "Fossilized Fish" in halves and "Fossilized Drake" in halves, halves
     run("selectPokemon(3); document.querySelector('[data-tab=\"catch\"]').click(); 1")
 
     # For a caught one, the tab says whether another can appear.
@@ -824,10 +995,36 @@ def _check_ankidex(window, settings):
         """
         document.querySelector('[data-dex="discovery"]').click();
         document.querySelector('.discovery-node[data-id="249"]').click();
-        [...new Set(Array.from(document.querySelectorAll('.discovery-line.line-active'), line => line.dataset.from).join(' ').split(' '))].sort()
+        [...new Set(Array.from(document.querySelectorAll('.px-path.active'), line => line.dataset.from).join(' ').split(' '))].sort()
         """
     )
     assert lines == ["144", "145", "146"], lines
+
+    # The name of a shiny is in foil on the map, in the details and in the dialogue
+    # box. The dots of one that is too long are part of the foil.
+    foil = run(
+        """
+        (() => {
+            const { owned, shinies } = state.collection;
+            const isNew = !owned.has(144);
+            owned.add(144);
+            shinies.add(144);
+            renderDiscoveryMap();
+            selectPokemon(144);
+            showHelp(null);
+            const looks = ['.discovery-node[data-id="144"] .name', '#det-name', '#dialogue-text'].map(place => {
+                const name = document.querySelector(place + ' .px-shiny');
+                return [name.textContent, getComputedStyle(name).color, name.firstChild.offsetWidth];
+            });
+            if (isNew) owned.delete(144);
+            shinies.delete(144);
+            renderDiscoveryMap();
+            closeDetails();
+            return looks;
+        })()
+        """
+    )
+    assert foil == [["Shiny Articuno", "rgba(0, 0, 0, 0)", 1]] * 3, foil
 
     # A rare sighting awards its secret badges once, and nothing else can be earned.
     def record(kind):
@@ -1094,6 +1291,7 @@ def main() -> int:
     _check_settings_arrow_keys(page, session.services)
     _check_auto_catch_scope(page, session.services.settings)
     _check_reviewer_buttons(page, session.services.settings)
+    _check_move_replacement(page, session.services.settings)
     _check_mobile_companion_names(window, session.services.db)
     _check_menu_navigation(window)
     _check_ankidex(window, session.services.settings)

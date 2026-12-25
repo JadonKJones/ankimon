@@ -68,9 +68,14 @@ const Pixels = (() => {
         const css = getComputedStyle(element);
         if (!width || css.visibility === 'hidden') return;
         const framed = element.matches('.px-box');
-        const line = framed ? cssVar('--line-hover') : (css.boxShadow.match(/^rgb[^)]+\)/) || [])[0];
-        fill.fillStyle = framed ? cssVar('--bg-card') : css.backgroundColor;
-        if (css.backgroundImage === 'none') fill.fillRect(left, top, width, height);
+        // A button is its line, and the plate inside it is a pseudo-element. The open
+        // section has both in its background.
+        const boxed = css.backgroundSize.startsWith('calc(100% - ');
+        const inside = element.matches('.px-button') && getComputedStyle(element, '::before');
+        const plate = boxed ? css.getPropertyValue('--plate').trim() : inside && inside.content !== 'none' && inside.backgroundColor;
+        const line = framed ? cssVar('--line-hover') : plate ? css.backgroundColor : (css.boxShadow.match(/^rgb[^)]+\)/) || [])[0];
+        fill.fillStyle = framed ? cssVar('--bg-card') : plate || css.backgroundColor;
+        if (boxed || css.backgroundImage === 'none') fill.fillRect(left, top, width, height);
         fill.strokeStyle = line;
         if (line) fill.strokeRect(left + 2, top + 2, width - 4, height - 4);
         art.globalAlpha = Number(css.opacity);

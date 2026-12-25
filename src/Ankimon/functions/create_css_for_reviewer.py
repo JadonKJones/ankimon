@@ -6,7 +6,8 @@ lives in a closed shadow root, so no selector can lean on Anki's page. Its theme
 is the ``night_mode`` class on ``#ankimon-hud`` itself.
 """
 
-from ..pixel_theme import FONT_STACK, NOTCH, colors, css_variables
+from ..const import status_names
+from ..pixel_theme import FONT_STACK, NOTCH, TYPES, colors, css_variables
 
 _COLORS = (
     "bg-card",
@@ -18,6 +19,12 @@ _COLORS = (
     "danger",
     "hp",
     "hp-half",
+    "type-ink",
+    "type-paper",
+    "shiny",
+    "shiny-glint",
+    *(f"status-{status}" for status in status_names),
+    *(f"word-{name}" for name in TYPES),
 )
 
 
@@ -68,7 +75,7 @@ _STYLED = f"""
     --card: initial;
 }}
 
-#ankimon-hud :is(.name-line > *, .value, .change, .status, .boost, .label) {{
+#ankimon-hud :is(.name-line > *, .value, .change, .types, .status, .boost, .label) {{
     background: var(--card);
     box-shadow: 0 0 0 3px var(--card);
 }}
@@ -99,6 +106,28 @@ _STYLED = f"""
 #ankimon-hud .name-line {{ display: flex; align-items: baseline; gap: 6px; max-width: 100%; }}
 #ankimon-hud .name-line b {{ overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 700; color: var(--text-bright); }}
 #ankimon-hud .name-line :is(svg, img) {{ flex: none; align-self: center; color: var(--text-bright); }}
+/* The name of a shiny Pokémon, in the gold foil of px-shiny. The foil is on the text
+   inside, because the name itself has the card's color behind it. */
+#ankimon-hud .name-line .shiny {{ color: var(--shiny); }}
+#ankimon-hud .foil {{
+    background: linear-gradient(105deg, var(--shiny) 0 44%, var(--shiny-glint) 0 50%, var(--shiny) 0 53%,
+                                var(--shiny-glint) 0 55%, var(--shiny) 0) 48% 0 / 300% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    /* A text-shadow would lie over the foil. */
+    text-shadow: none;
+    filter: drop-shadow(0 0 1px var(--edge)) drop-shadow(0 0 2px var(--edge)) !important;
+}}
+@media (prefers-reduced-motion: no-preference) {{
+    /* The page's script turns off every other animation. */
+    #ankimon-hud .foil {{ animation: ankimon-shiny-glint 5s steps(60) infinite !important; }}
+}}
+@keyframes ankimon-shiny-glint {{
+    0%, 55% {{ background-position: 100% 0; }}
+    100% {{ background-position: 0 0; }}
+}}
+#ankimon-hud .sr-only {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }}
 #ankimon-hud .gender {{ font-size: 15px; line-height: 14px; -webkit-text-stroke: 0.5px; color: var(--text-bright); }}
 #ankimon-hud .value {{ font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text-bright); }}
 #ankimon-hud .player .value {{ margin-right: 4vw; }}
@@ -113,8 +142,37 @@ _STYLED = f"""
 #ankimon-hud .change i {{ font-style: normal; color: var(--danger); }}
 #ankimon-hud .change .up {{ color: var(--hp); }}
 
-/* A condition and the boosts, as one line of text beside the sprite */
+/* The wild one's types, a condition and the boosts, as one line of text beside the
+   sprite. The types come first, as they are always there: nothing moves them. Two long
+   ones wrap, or they would squeeze the sprite in a narrow window. */
 #ankimon-hud .state {{ display: flex; flex: 1; flex-wrap: wrap-reverse; align-items: baseline; gap: 4px 10px; margin-bottom: 5px; }}
+#ankimon-hud .types {{ display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 7px; font-weight: 700; }}
+#ankimon-hud .types span {{ color: var(--type); }}
+/* The condition in a box of its own color, with a darker line around it. The line and
+   the color are two shapes, so that the line also goes around the stepped corners. */
+#ankimon-hud .status.box {{
+    --step: 2px;
+    position: relative;
+    z-index: 0;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 14px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    text-shadow: none;
+    color: var(--type-ink);
+}}
+#ankimon-hud .status.box.light {{ color: var(--type-paper); }}
+#ankimon-hud .status.box::before, #ankimon-hud .status.box::after {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    clip-path: {NOTCH};
+    background: linear-gradient(rgba(0, 0, 0, 0.2), rgba(0, 0, 0, 0.2)) var(--fill);
+}}
+#ankimon-hud .status.box::after {{ inset: 2px; background: var(--fill); }}
 #ankimon-hud .boost i {{
     display: inline-block;
     width: 10px;
@@ -173,6 +231,8 @@ _STYLED = f"""
     #ankimon-hud {{ font-size: 13px; line-height: 16px; }}
     #ankimon-hud .name-line b {{ font-size: 15px; }}
     #ankimon-hud .state {{ column-gap: 6px; }}
+    /* Leaves more room for the sprite beside it. */
+    #ankimon-hud .status.box {{ padding: 4px 6px; letter-spacing: 0; }}
 }}
 
 /* Battle view: the games' diagonal, with each bar beside its sprite. A window that

@@ -21,9 +21,10 @@ from .functions.battle_functions import (
     update_pokemon_battle_status,
     validate_pokemon_status,
     BattleLine,
+    BattleLog,
     battle_lines,
 )
-from .functions.drawing_utils import tooltipWithColour
+from .functions.drawing_utils import show_message
 from .utils import (
     safe_get_random_move,
     play_effect_sound,
@@ -52,8 +53,10 @@ from .functions.hp_recovery import (
 from .functions.smart_battle import smart_battle_enabled
 from .functions.smart_move_selection import choose_best_move
 from .functions.condition_evolutions import (
+    add_hp_lost,
     flush_unsaved_move_uses,
     move_use_evolution_due,
+    record_hp_lost,
     record_move_use,
     tracked_move,
 )
@@ -347,6 +350,9 @@ class BattleState:
     # Set when the active Pokemon is swapped mid-battle: the incoming Pokemon
     # spends the next battle round switching in and does not attack.
     swap_turn_pending: bool = False
+    # HP the active Pokemon (by individual_id) has lost in this battle.
+    hp_lost: int = 0
+    hp_lost_by: Any = None
 
 
 _state = BattleState()
@@ -359,8 +365,6 @@ def init_battle_state(collected_pokemon_ids: set):
 
 
 def _get_cards_per_round() -> int:
-    # The tracker calls this while build_core is still running. Its registry
-    # settings are ready then, but this module's globals are bound only later.
     current_settings = services.settings or settings_obj
     if current_settings is None:
         return 2
@@ -374,6 +378,23 @@ def _get_cards_per_round() -> int:
         except (ValueError, IndexError):
             return 2
     return 2
+
+
+def _settle_enemy_faint(s, window):
+    """Catch or defeat the fainted wild Pokemon, or ask. True if a new one came."""
+    evo = services.evo_window
+    replaced = handle_enemy_faint(
+        main_pokemon,
+        enemy_pokemon,
+        s.collected_pokemon_ids,
+        window if is_alive(window) else None,
+        evo if is_alive(evo) else None,
+        reviewer_obj,
+        logger,
+        achievements,
+    )
+    s.mutator_full_reset = 1
+    return bool(replaced)
 
 
 @changes_encounter
@@ -489,21 +510,27 @@ def on_review_card(*args):
         true_dmg_from_user_move = 0
         true_dmg_from_enemy_move = 0
 
-        if ankimon_tracker_obj.cards_battle_round >= _get_cards_per_round():
+        round_due = ankimon_tracker_obj.cards_battle_round >= _get_cards_per_round()
+        if round_due and enemy_pokemon.hp < 1:
+            # The wild Pokemon waits for Catch or Defeat. No round is fought until
+            # then, or poison and burns would go on hurting the player's Pokemon.
+            # A queued flee does nothing here: the choice ends this battle.
+            ankimon_tracker_obj.cards_battle_round = 0
+            encounter_replaced = _settle_enemy_faint(s, services.test_window)
+        elif round_due:
             ankimon_tracker_obj.cards_battle_round = 0
             ankimon_tracker_obj.attack_counter = 0
             # A flee queued from the Ankimon > Game menu takes this turn: the
             # battle ends with no exp and no capture, and a new wild Pokemon
-            # appears. Not once the enemy has fainted: then the catch/defeat
-            # decision is pending, and resolving it rolls the next encounter.
+            # appears.
             if (
                 getattr(ankimon_tracker_obj, "flee_requested", False)
-                and enemy_pokemon.hp > 0
                 and not _trapped_from_fleeing()
             ):
                 _flee_from_battle()
                 return
             ankimon_tracker_obj.pokemon_encounter += 1
+            ankimon_tracker_obj.calc_multiply_card_rating()
             multiplier = ankimon_tracker_obj.multiplier
             review_grade = ankimon_tracker_obj.last_review_grade
             is_review_based_damage_enabled = settings_obj.get(
@@ -587,6 +614,8 @@ def on_review_card(*args):
                     enemy_pokemon, user_attack
                 )
 
+            # A new battle, or a switch: also one back to the same Pokemon.
+            fresh_start = s.mutator_full_reset != 0
             results = simulate_battle_with_poke_engine(
                 main_pokemon,
                 enemy_pokemon,
@@ -598,6 +627,9 @@ def on_review_card(*args):
                 track_move=tracked_move(main_pokemon.id),
                 me_first_copy_source=me_first_copy_source,
             )
+            if results is None:
+                # The engine failed and has already shown its own error window.
+                return
 
             battle_info = results[0]
             s.new_state = copy.deepcopy(results[1])
@@ -632,9 +664,21 @@ def on_review_card(*args):
             # Wyrdeer). Offer it on the use that completes it, and again at the
             # start of each battle while it stays due (say, until the player
             # travels to the required region).
-            if record_move_use(main_pokemon, battle_info) or (
-                ankimon_tracker_obj.pokemon_encounter == 1
-                and move_use_evolution_due(main_pokemon)
+            #
+            # Galarian Yamask counts the HP it lost in this battle instead. A
+            # switch or a faint starts over.
+            if fresh_start or s.hp_lost_by != main_pokemon.individual_id:
+                s.hp_lost, s.hp_lost_by = 0, main_pokemon.individual_id
+            s.hp_lost = add_hp_lost(
+                s.hp_lost, s.new_state.user.active.hp, battle_info
+            )
+            if (
+                record_move_use(main_pokemon, battle_info)
+                or record_hp_lost(main_pokemon, s.hp_lost)
+                or (
+                    ankimon_tracker_obj.pokemon_encounter == 1
+                    and move_use_evolution_due(main_pokemon)
+                )
             ):
                 move_use_offer = _MoveUseOffer(
                     main_pokemon.individual_id,
@@ -702,8 +746,8 @@ def on_review_card(*args):
                 text = f"{swapped_name} is switching in and lost its turn!"
                 lines.insert(0, BattleLine(text, "user", headline=True))
 
-            formatted_battle_log = "\n".join(lines)
-            tooltipWithColour(formatted_battle_log, color, lines=lines)
+            formatted_battle_log = BattleLog("\n".join(lines), lines)
+            show_message(formatted_battle_log, color)
 
             # Observable turn outcome for the agent harness.
             events.emit(
@@ -720,7 +764,7 @@ def on_review_card(*args):
             )
 
             if true_dmg_from_enemy_move > 0:
-                _show_hp_change(main_pokemon, -int(true_dmg_from_enemy_move), x=-150)
+                _show_hp_change(-int(true_dmg_from_enemy_move), x=-150)
             if true_dmg_from_enemy_move > 0 and (multiplier < 1 or opponent_forced):
                 reviewer_obj.myseconds = settings_obj.compute_special_variable(
                     "animate_time"
@@ -731,7 +775,7 @@ def on_review_card(*args):
                 reviewer_obj.seconds = settings_obj.compute_special_variable(
                     "animate_time"
                 )
-                _show_hp_change(enemy_pokemon, -int(true_dmg_from_user_move), x=150)
+                _show_hp_change(-int(true_dmg_from_user_move), x=150)
                 if is_review_based_damage_enabled:
                     if multiplier == 1:
                         play_effect_sound(settings_obj, "HurtNormal")
@@ -745,10 +789,10 @@ def on_review_card(*args):
                 reviewer_obj.seconds = 0
 
             if int(heals_to_user) != 0:
-                _show_hp_change(main_pokemon, int(heals_to_user), x=-300)
+                _show_hp_change(int(heals_to_user), x=-300)
 
             if int(heals_to_opponent) != 0:
-                _show_hp_change(enemy_pokemon, int(heals_to_opponent), x=300)
+                _show_hp_change(int(heals_to_opponent), x=300)
 
             encounter_replaced = False
             if enemy_pokemon.hp < 1:
@@ -761,11 +805,6 @@ def on_review_card(*args):
                 faint_window = services.test_window
                 live_faint_window = faint_window if is_alive(faint_window) else None
                 # Only when the window is actually showing the battle view.
-                # Manual mode (the shipped default) never sets
-                # faint_processed, so while the catch/defeat screen is up this
-                # block is re-entered on every completed round — and with
-                # paint_now that would flash the battle scene over the death
-                # screen each time before handle_enemy_faint() restored it.
                 if (
                     live_faint_window is not None
                     and getattr(live_faint_window, "current_view", None) == "battle"
@@ -791,7 +830,6 @@ def on_review_card(*args):
                         )
                     except RuntimeError:
                         live_faint_window = None
-                evo = services.evo_window
                 # handle_enemy_faint() returns True when it replaced
                 # enemy_pokemon with a fresh wild encounter (auto-catch/
                 # auto-defeat/override/wishlist all do, via new_pokemon(),
@@ -802,19 +840,7 @@ def on_review_card(*args):
                 # Manual mode (False) shows the death/catch screen instead,
                 # already excluded from that repaint via the enemy_pokemon.hp
                 # > 0 check further down.
-                encounter_replaced = bool(
-                    handle_enemy_faint(
-                        main_pokemon,
-                        enemy_pokemon,
-                        s.collected_pokemon_ids,
-                        live_faint_window,
-                        evo if is_alive(evo) else None,
-                        reviewer_obj,
-                        logger,
-                        achievements,
-                    )
-                )
-                s.mutator_full_reset = 1
+                encounter_replaced = _settle_enemy_faint(s, live_faint_window)
         else:
             encounter_replaced = False
 
@@ -935,18 +961,12 @@ def on_review_card(*args):
         )
 
 
-def _show_hp_change(pokemon, amount, x):
-    """Say whose HP went up or down. ``x`` puts the message on that Pokémon's side."""
-    name = getattr(pokemon, "display_name", None) or str(pokemon.name).capitalize()
-    tooltipWithColour(
-        services.translator.translate(
-            "battle_hp_change",
-            pokemon_name=name,
-            amount=f"{'+' if amount > 0 else '−'}{abs(amount)}",
-        ),
-        "#68FA94" if amount > 0 else "#F06060",
-        x=x,
-    )
+def _show_hp_change(amount, x):
+    """Show "-5 HP" or "+5 HP". ``x`` puts it on the side of the Pokémon that it is about.
+
+    Onigiri's HUD knows these messages by exactly this text, in every language."""
+    if amount:  # Shedinja's Substitute costs a quarter of 1 HP.
+        show_message(f"{amount:+d} HP", "#68FA94" if amount > 0 else "#F06060", x=x)
 
 
 def _trapped_from_fleeing():
@@ -962,7 +982,7 @@ def _trapped_from_fleeing():
         or str(enemy_pokemon.name).capitalize()
     )
     events.emit("flee_trapped", pokemon=enemy_pokemon.name, id=enemy_pokemon.id)
-    tooltipWithColour(
+    show_message(
         services.translator.translate(
             "flee_trapped",
             pokemon_name=name,
@@ -989,7 +1009,7 @@ def _flee_from_battle():
         reviewer_obj,
         update_hud=True,
     )
-    tooltipWithColour(
+    show_message(
         services.translator.translate("flee_success", pokemon_name=name), "#5DADE2"
     )
 

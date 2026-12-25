@@ -9,12 +9,13 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QAbstractItemView,
 )
-from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QIcon, QColor
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, qGray
 
 from ..utils import format_move_name
 from ..functions.pokedex_functions import find_details_move
-from ..functions.gui_functions import type_icon_path, move_category_path, set_window_icon
+from ..business import type_colors
+from ..functions.gui_functions import set_window_icon
 
 
 class AttackDialog(QDialog):
@@ -41,18 +42,15 @@ class AttackDialog(QDialog):
         name_item.setData(Qt.ItemDataRole.UserRole, move_name)
 
         m_type = (move.get("type") or "Normal")
-        type_item = QTableWidgetItem("")
-        tp = type_icon_path(m_type.lower())
-        if tp.exists():
-            type_item.setIcon(QIcon(str(tp)))
-        type_item.setToolTip(m_type)
+        type_item = QTableWidgetItem(m_type)
+        type_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        color = QColor(type_colors(m_type.capitalize()))
+        if color.isValid():
+            type_item.setBackground(color)
 
         cat = move.get("category") or "Status"
-        cat_item = QTableWidgetItem("")
-        cp = move_category_path(cat)
-        if cp.exists():
-            cat_item.setIcon(QIcon(str(cp)))
-        cat_item.setToolTip(cat)
+        cat_item = QTableWidgetItem(cat)
+        cat_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
         bp = move.get("basePower")
         bp_item = QTableWidgetItem("--" if bp in (None, 0, "0") else str(bp))
@@ -100,7 +98,6 @@ class AttackDialog(QDialog):
             ["Name", "Type", "Category", "Power", "Accuracy", "PP", "Effect"]
         )
         self.table.setRowCount(len(rows))
-        self.table.setIconSize(QSize(44, 26))
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -108,7 +105,10 @@ class AttackDialog(QDialog):
 
         for r, (kind, name) in enumerate(rows):
             for c, cell in enumerate(self._row_cells(name)):
-                if kind == "new":
+                if c == 1:  # The type's color is behind this text.
+                    light = qGray(cell.background().color().rgb()) > 125
+                    cell.setForeground(QColor("#111111" if light else "#ffffff"))
+                elif kind == "new":
                     cell.setForeground(QColor("#2563eb"))
                 self.table.setItem(r, c, cell)
             if kind == "new":

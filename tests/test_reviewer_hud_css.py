@@ -121,8 +121,45 @@ def test_both_themes_give_every_color_the_hud_uses():
     styled = Path(SRC / "functions" / "create_gui_functions.py").read_text("utf-8")
     used = set(re.findall(r"var\(--([\w-]+)", STYLED + styled))
     # These come with a part: from its own rule or from its markup. The page's
-    # script sets the card's color.
-    assert used - light.keys() == {"step", "fill", "level", "bar", "card", "edge"}
+    # script sets the card's color. "status-" and "word-" are the start of the colors
+    # of a condition and of a type's name.
+    parts = {"step", "fill", "level", "bar", "card", "edge", "type"}
+    parts |= {"status-", "word-"}
+    assert used - light.keys() == parts
+
+
+def test_every_condition_has_a_box_that_its_name_can_be_read_on():
+    def light(color):
+        parts = [int(color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (
+            p / 12.92 if p <= 0.04045 else ((p + 0.055) / 1.055) ** 2.4 for p in parts
+        )
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    palette = _colors_of("#ankimon-hud") | {"type-paper": "#ffffff"}
+    assert set(markup._DARK_BOXES) < set(markup.status_names)
+    for status in markup.status_names:
+        ink = "type-paper" if status in markup._DARK_BOXES else "type-ink"
+        low, high = sorted(light(palette[key]) for key in (ink, f"status-{status}"))
+        assert (high + 0.05) / (low + 0.05) >= 4.5, status
+
+
+def test_a_shiny_name_has_the_foil_of_the_pixel_ui():
+    """The HUD can't link pixel-ui.css, so it repeats ``px-shiny``."""
+    sheet = (SRC / "web" / "pixel-ui.css").read_text("utf-8")
+
+    def foil(css):
+        gradient = re.search(
+            r"linear-gradient\(105deg,(.*?55%, var\(--shiny\) 0)\)", css, re.S
+        )
+        steps = re.search(r"@keyframes [\w-]*shiny-glint \{(.*?\})\s*\}", css, re.S)
+        timing = re.search(r"shiny-glint (5s steps\(\d+\) infinite)", css)
+        return [" ".join(part[1].split()) for part in (gradient, steps, timing)]
+
+    assert foil(STYLED) == foil(sheet)
+    moving = STYLED.index("animation: ankimon-shiny-glint")
+    before = STYLED[:moving].rindex("@media")
+    assert STYLED[before:].startswith("@media (prefers-reduced-motion: no-preference)")
 
 
 def test_the_stylesheet_adds_no_color_and_no_round_corner_of_its_own():

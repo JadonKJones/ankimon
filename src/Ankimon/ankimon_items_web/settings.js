@@ -27,7 +27,8 @@
         'gui.hud_enemy_sprite',
         'gui.hud_xp_bar',
         'gui.hud_hp_bars',
-        'gui.hud_status_badge',
+        'gui.hud_player_status_badge',
+        'gui.hud_enemy_status_badge',
         'gui.hud_owned_indicator',
         'gui.hud_enemy_shiny_indicator',
         'gui.hud_player_shiny_indicator',
@@ -63,6 +64,7 @@
         state.explicitHudOverrides.clear();
         state.explicitGifOverrides.clear();
         renderAll();
+        if (state.data.show) showSetting(state.data.show);
     };
 
     // The original labels also identify settings in the native window and
@@ -72,6 +74,7 @@
         'gui.web_theme': 'Color theme',
         'misc.show_tip_on_startup': 'Daily tip',
         'misc.ssh': 'Check for updates',
+        'misc.ankiweb_updates': 'AnkiWeb updates',
         'misc.YouShallNotPass_Ankimon_News': 'Hide news at startup',
         'misc.developer_mode': 'Developer mode',
         'misc.discord_rich_presence': 'Discord activity',
@@ -84,6 +87,7 @@
         'battle.hp_regeneration': 'HP recovery',
         'controls.allow_to_choose_moves': 'Choose moves',
         'misc.remove_level_cap': 'Remove level cap',
+        'battle.auto_move_replacement': 'Auto move replacement',
         'battle.automatic_battle': 'When a wild Pokémon faints',
         'battle.auto_catch_scope': 'What counts as a duplicate',
         'battle.team_level_gap': 'Team level gap',
@@ -121,6 +125,7 @@
         'gui.pop_up_dialog_message_on_encounter': 'Rare encounter alert',
         'gui.pop_up_dialog_message_on_item': 'Item alert',
         '__chips__hud_element_toggles': 'Visible elements',
+        'gui.hud_status_style': 'Status style',
         'audio.sound_effects': 'Sound effects',
         'audio.sounds': 'Pokémon cries',
         'audio.battle_sounds': 'Battle cries',
@@ -143,6 +148,7 @@
         'gui.web_theme': 'dark mode light mode night day white black bright appearance look style skin',
         'misc.show_tip_on_startup': 'hints help advice launch open popup',
         'misc.ssh': 'upgrade new version release internet online network connection',
+        'misc.ankiweb_updates': 'upgrade release addon add-on',
         'misc.YouShallNotPass_Ankimon_News': 'announcements changelog launch open popup annoying',
         'misc.developer_mode': 'debug backup save testing',
         'misc.discord_rich_presence': 'status friends playing streaming privacy',
@@ -155,6 +161,7 @@
         'battle.hp_regeneration': 'heal healing health team restore regenerate recover rest dying dead die weak',
         'controls.allow_to_choose_moves': 'pick select manual attack fight control myself',
         'misc.remove_level_cap': 'maximum max limit 100 unlimited higher',
+        'battle.auto_move_replacement': 'automatic automatically learn learning learnset moveset new attacks teach forget pick select popup prompt ask asking level up evolve',
         'battle.automatic_battle': 'auto automatically autocatch autodefeat everything afk hands free kill skip farm grind',
         'battle.auto_catch_scope': 'duplicates living dex pokedex owned already have',
         'battle.smart_battle': 'ai automatic automatically fight bot strongest best easier swap',
@@ -192,6 +199,12 @@
         'gui.pop_up_dialog_message_on_encounter': 'notifications message legendary spawn appear',
         'gui.pop_up_dialog_message_on_item': 'notifications message drop loot reward',
         '__chips__hud_element_toggles': 'hide show remove clutter gender level health interface display overlay',
+        'gui.hud_player_status_badge': 'condition poisoned paralyzed asleep frozen fainted badge mine own',
+        'gui.hud_enemy_status_badge': 'condition poisoned paralyzed asleep frozen fainted badge wild their',
+        'gui.hud_enemy_type': 'types element weakness weak strong effective matchup wild their fire water grass',
+        'gui.hud_status_style': 'condition poisoned paralyzed asleep frozen fainted badge boxy label color colour text',
+        'gui.battle_log_moves': 'attack attacks names text messages',
+        'gui.battle_log_effects': 'damage lost gained healed missed messages',
         'audio.sound_effects': 'audio noise mute silent quiet loud',
         'audio.sounds': 'audio noise mute silent quiet loud voice',
         'audio.battle_sounds': 'audio noise mute silent quiet loud voice',
@@ -242,41 +255,48 @@
         'battle.hp_regeneration': 'leftovers',
         'controls.allow_to_choose_moves': 'choice-band',
         'misc.remove_level_cap': 'lucky-egg',
+        'battle.auto_move_replacement': 'metronome',
         'battle.smart_battle': 'black-belt',
         'battle.auto_catch_wishlist': 'heart-scale',
         'evolution.friendship_time_enabled': 'heart-scale',
         'evolution.timezone_auto': 'dawn-stone',
+        'gui.hud_status_style': 'burn-heal',
         'trainer.cash_reward_amount': 'nugget',
         'trainer.cash_reward_interval': 'nugget',
     };
 
     // The HUD picture's switches, with the place of each element in
-    // hud-preview.png as [left, top, width, height] on a 900 by 190 canvas.
+    // hud-preview.png as [left, top, width, height] on a 900 by 150 canvas.
+    // A fifth value is the Status Style that has the element there.
     const HUD_GROUPS = {
         'On screen': {
-            'gui.hud_player_sprite': [[30, 57, 38, 51]],
-            'gui.hud_enemy_sprite': [[825, 59, 42, 50]],
-            'gui.reviewer_text_message_box': [[330, 100, 84, 20], [487, 100, 44, 20], [554, 134, 28, 18]],
+            'gui.hud_player_sprite': [[30, 17, 38, 51]],
+            'gui.hud_enemy_sprite': [[825, 19, 42, 50]],
+            'gui.reviewer_text_message_box': [[339, 68, 84, 20], [497, 68, 44, 20], [319, 94, 25, 18], [556, 94, 25, 18]],
+            'gui.battle_log_moves': [[339, 68, 84, 20], [497, 68, 44, 20]],
+            'gui.battle_log_effects': [[319, 94, 25, 18], [556, 94, 25, 18]],
             'gui.hud_styling': [],
         },
         'HP and XP': {
-            'gui.hud_hp_bars': [[453, 155, 441, 10], [6, 155, 441, 10]],
-            'gui.hud_hp_text': [[487, 134, 64, 18], [349, 134, 64, 18]],
-            'gui.hud_xp_bar': [[29, 172, 787, 10]],
-            'gui.hud_xp_values': [[821, 169, 75, 16]],
+            'gui.hud_hp_bars': [[453, 115, 441, 10], [6, 115, 441, 10]],
+            'gui.hud_hp_text': [[487, 94, 64, 18], [349, 94, 64, 18]],
+            'gui.hud_xp_bar': [[29, 132, 787, 10]],
+            'gui.hud_xp_values': [[821, 129, 75, 16]],
         },
         'Name tag': {
-            'gui.hud_pokemon_name': [[729, 134, 48, 18], [34, 134, 62, 18]],
-            'gui.hud_pokemon_lvl': [[855, 134, 41, 18], [174, 134, 40, 18]],
-            'gui.hud_pokemon_gender': [[780, 134, 13, 18], [99, 134, 13, 18]],
-            'gui.hud_pokemon_id': [[694, 134, 33, 18], [4, 134, 28, 18]],
-            'gui.hud_pokemon_gen': [[816, 134, 37, 18], [134, 134, 38, 18]],
+            'gui.hud_pokemon_name': [[751, 94, 48, 18], [34, 94, 62, 18]],
+            'gui.hud_pokemon_lvl': [[859, 94, 37, 18], [155, 94, 37, 18]],
+            'gui.hud_pokemon_gender': [[803, 94, 13, 18], [99, 94, 13, 18]],
+            'gui.hud_pokemon_id': [[716, 94, 33, 18], [4, 94, 28, 18]],
+            'gui.hud_pokemon_gen': [[819, 94, 37, 18], [115, 94, 38, 18]],
         },
         'Markers': {
-            'gui.hud_player_shiny_indicator': [[116, 135, 15, 15]],
-            'gui.hud_enemy_shiny_indicator': [[798, 135, 15, 15]],
-            'gui.hud_owned_indicator': [[676, 135, 15, 15]],
-            'gui.hud_status_badge': [[741, 111, 49, 18]],
+            'gui.hud_player_shiny_indicator': [[34, 94, 62, 18]],
+            'gui.hud_enemy_shiny_indicator': [[751, 94, 48, 18]],
+            'gui.hud_owned_indicator': [[698, 95, 15, 15]],
+            'gui.hud_enemy_type': [[738, 68, 51, 18, 'box'], [738, 71, 51, 18, 'minimal']],
+            'gui.hud_player_status_badge': [[111, 65, 83, 24, 'box'], [110, 71, 61, 18, 'minimal']],
+            'gui.hud_enemy_status_badge': [[661, 65, 70, 24, 'box'], [683, 71, 49, 18, 'minimal']],
         },
     };
 
@@ -285,6 +305,14 @@
         'battle.smart_battle': 'Half XP',
         'misc.ssh': 'Restart Anki',
         'controls.key_for_opening_closing_ankimon': 'Restart Anki',
+    };
+
+    // HUD switches that do nothing while another one is off: [that one, why].
+    const HUD_NEEDS = {
+        'gui.hud_xp_bar': ['gui.hud_styling', 'Please enable Styling for bars to show'],
+        'gui.hud_hp_bars': ['gui.hud_styling', 'Please enable Styling for bars to show'],
+        'gui.battle_log_moves': ['gui.reviewer_text_message_box', 'Please enable Battle Log to show moves'],
+        'gui.battle_log_effects': ['gui.reviewer_text_message_box', 'Please enable Battle Log to show effects'],
     };
 
     // [parent, required value, dependent]. Search keeps the parent reachable.
@@ -385,7 +413,7 @@
             }
         }
         document.getElementById('settings-content').replaceChildren(content);
-        updateHudStylingDependentUi();
+        updateDependentHudSwitches();
         const group = groups.find(g => g.label === state.activeGroup) || groups[0];
         state.activeGroup = group?.label;
         const pages = group ? pagesFor(group) : [];
@@ -500,7 +528,9 @@
             sprite.onerror = null;
             sprite.src = '../user_files/sprites/front_default/0.png';
         };
-        sprite.src = `../user_files/sprites/front_default/${id}.png`;
+        // The sprites of Ankimon's own forms ship with it; same rule as in sprite_functions.py.
+        const root = id > 20000 ? '../addon_sprites/pokemon' : '../user_files/sprites';
+        sprite.src = `${root}/front_default/${id}.png`;
         node('span', '', tile).textContent = name;
         return tile;
     }
@@ -572,7 +602,7 @@
                 card.title = `${name} (#${id})`;
                 const paint = () => {
                     const listed = ids().includes(id);
-                    card.classList.toggle('in-wishlist', listed);
+                    card.classList.toggle('chosen', listed);
                     card.setAttribute('aria-pressed', String(listed));
                 };
                 paint();
@@ -605,16 +635,28 @@
             clearTimeout(timer);
             request++;
             backdrop.remove();
-            document.removeEventListener('keydown', onEscape);
+            document.removeEventListener('keydown', onKey);
             onClose();
         }
-        const onEscape = event => { if (event.key === 'Escape') close(); };
+        // Close is above the search field, and the tiles are below it.
+        const onKey = event => {
+            const target = document.activeElement;
+            if (event.key === 'Escape') close();
+            else if (target === input) {
+                if (!focusOn({ArrowUp: closeButton, ArrowDown: grid.firstElementChild}[event.key])) return;
+            } else if (target === closeButton) {
+                if (event.key !== 'ArrowDown') return;
+                focusOn(input);
+            } else if (event.key.startsWith('Arrow') && grid.contains(target)) {
+                focusOn(closestTile(target, grid.children, event.key)) || (event.key === 'ArrowUp' && focusOn(input));
+            } else return;
+            event.preventDefault();
+        };
 
-        const cross = button('wishlist-modal-close', '×', close);
-        cross.setAttribute('aria-label', 'Close');
-        header.append(cross);
+        const closeButton = button('px-button', 'Close', close);
+        header.append(closeButton);
         backdrop.addEventListener('click', event => { if (event.target === backdrop) close(); });
-        document.addEventListener('keydown', onEscape);
+        document.addEventListener('keydown', onKey);
         input.addEventListener('input', () => {
             clearTimeout(timer);
             request++;
@@ -663,11 +705,9 @@
                 return;
             }
             btn.addEventListener('click', () => {
-                if (
-                    ['gui.hud_xp_bar', 'gui.hud_hp_bars'].includes(chip.key)
-                    && !getSettingValue('gui.hud_styling')
-                ) {
-                    showToast('Please enable Styling for bars to show', false, true);
+                const [needed, reason] = HUD_NEEDS[chip.key] || [];
+                if (needed && !getSettingValue(needed)) {
+                    showToast(reason, false, true);
                     return;
                 }
                 const now = !btn.classList.contains('active');
@@ -677,9 +717,7 @@
                 setEdit(chip.key, now);
                 btn.classList.toggle('active', now);
                 btn.setAttribute('aria-pressed', String(now));
-                if (chip.key === 'gui.hud_styling') {
-                    updateHudStylingDependentUi();
-                }
+                updateDependentHudSwitches();
                 updateDirtyUI();
             });
             wrap.appendChild(btn);
@@ -700,10 +738,10 @@
             node('h4', 'px-heading', group).textContent = label;
             for (const [key, places] of Object.entries(parts)) {
                 if (chips.has(key)) group.append(chips.get(key));
-                for (const [left, top, width, height] of places) {
-                    const mark = node('i', '', picture);
+                for (const [left, top, width, height, style = ''] of places) {
+                    const mark = node('i', style, picture);
                     mark.dataset.part = key;
-                    mark.style.cssText = `left:${left / 9}%;top:${top / 1.9}%;width:${width / 9}%;height:${height / 1.9}%`;
+                    mark.style.cssText = `left:${left / 9}%;top:${top / 1.5}%;width:${width / 9}%;height:${height / 1.5}%`;
                 }
             }
         }
@@ -727,7 +765,14 @@
         const picture = document.querySelector('.hud-picture');
         if (!picture) return;
         picture.classList.toggle('plain', !getSettingValue('gui.hud_styling'));
-        for (const mark of picture.children) mark.classList.toggle('off', !getSettingValue(mark.dataset.part));
+        picture.classList.toggle('minimal', getSettingValue('gui.hud_status_style') === 'minimal');
+        for (const mark of picture.children) {
+            const off = !getSettingValue(mark.dataset.part);
+            // A shiny Pokémon's name loses its gold, not its place.
+            const gold = mark.dataset.part.endsWith('shiny_indicator');
+            mark.classList.toggle('off', off && !gold);
+            mark.style.backdropFilter = off && gold ? 'grayscale(1) contrast(1.06) brightness(1.14)' : '';
+        }
     }
 
     const KEY_ROW = '`1234567890-=';
@@ -1268,23 +1313,22 @@
         return setting ? setting.value : undefined;
     }
 
-    function updateHudStylingDependentUi() {
-        const stylingEnabled = !!getSettingValue('gui.hud_styling');
-        const xpBarToggle = document.querySelector(
-            '.setting-chip[data-key="gui.hud_xp_bar"]'
-        );
-        const hpBarsToggle = document.querySelector(
-            '.setting-chip[data-key="gui.hud_hp_bars"]'
-        );
-        [xpBarToggle, hpBarsToggle].forEach((toggle) => {
-            if (!toggle) return;
-            toggle.classList.toggle('unavailable', !stylingEnabled);
-            toggle.setAttribute('aria-disabled', String(!stylingEnabled));
-            toggle.title = stylingEnabled
-                ? ''
-                : 'Enable Styling to use HUD bars';
-        });
+    function updateDependentHudSwitches() {
+        for (const [key, [needed, reason]] of Object.entries(HUD_NEEDS)) {
+            const toggle = document.querySelector(`.setting-chip[data-key="${key}"]`);
+            if (!toggle) continue;
+            const available = !!getSettingValue(needed);
+            toggle.classList.toggle('unavailable', !available);
+            toggle.setAttribute('aria-disabled', String(!available));
+            toggle.title = available ? '' : reason;
+        }
 
+        const stylingEnabled = !!getSettingValue('gui.hud_styling');
+        const statusStyle = state.rows.get('gui.hud_status_style');
+        statusStyle?.classList.toggle('unavailable', !stylingEnabled);
+        for (const control of statusStyle?.querySelectorAll('.setting-stepper > *') || []) {
+            control.disabled = !stylingEnabled;
+        }
         const capturedStateToggle = document.querySelector(
             '.setting-chip[data-key="gui.hud_owned_indicator"]'
         );
@@ -1352,6 +1396,16 @@
         state.activeGroup = group;
         state.page = page ?? pagesFor(target)[0].label;
         setSearch('');
+    }
+
+    // Another screen can send the player to one setting, such as the active region.
+    function showSetting(key) {
+        const row = state.rows.get(key);
+        if (!row) return;
+        const {group, page} = row.closest('.settings-group').dataset;
+        openPage(group, page);
+        selectRow(row);
+        focusRow();
     }
 
     function normalize(text) {
@@ -1521,30 +1575,15 @@
         unsavedGuardOpen = true;
         const n = Object.keys(state.edits).length;
 
-        const backdrop = document.createElement('div');
-        backdrop.className = 'wishlist-modal-backdrop';
-
-        const content = document.createElement('div');
-        content.className = 'wishlist-modal-content px-box';
-        content.style.maxWidth = '420px';
-
-        const header = document.createElement('div');
-        header.className = 'wishlist-modal-header';
-        const title = document.createElement('h3');
-        title.className = 'wishlist-modal-title';
-        title.textContent = 'Unsaved Changes';
-        header.appendChild(title);
-
-        const body = document.createElement('div');
-        body.className = 'wishlist-modal-body';
-        const msg = document.createElement('div');
-        msg.className = 'wishlist-modal-subtitle';
-        msg.textContent = 'You have ' + n + ' unsaved ' +
-            (n === 1 ? 'change' : 'changes') +
-            '. Save before leaving, discard them, or stay on this page?';
-        body.appendChild(msg);
-
         const opener = document.activeElement;
+        const backdrop = node('div', 'wishlist-modal-backdrop', document.body);
+        const content = node('div', 'wishlist-modal-content unsaved px-box', backdrop);
+        content.setAttribute('role', 'dialog');
+        content.setAttribute('aria-label', 'Unsaved changes');
+        node('h3', 'wishlist-modal-title', content).textContent = 'Unsaved changes';
+        node('p', '', content).textContent =
+            `You have ${n} unsaved ${n === 1 ? 'change' : 'changes'}. Save before leaving?`;
+
         const close = () => {
             backdrop.remove();
             unsavedGuardOpen = false;
@@ -1553,22 +1592,8 @@
         };
         const handleEsc = (e) => { if (e.key === 'Escape') close(); };
 
-        const actions = document.createElement('div');
-        actions.style.display = 'flex';
-        actions.style.gap = '10px';
-        actions.style.justifyContent = 'flex-end';
-
-        const stayBtn = document.createElement('button');
-        stayBtn.type = 'button';
-        stayBtn.className = 'px-button';
-        stayBtn.textContent = 'Stay';
-        stayBtn.addEventListener('click', close);
-
-        const discardBtn = document.createElement('button');
-        discardBtn.type = 'button';
-        discardBtn.className = 'px-button';
-        discardBtn.textContent = 'Discard & Leave';
-        discardBtn.addEventListener('click', () => {
+        const stay = button('px-button', 'Stay', close);
+        const discard = button('px-button', 'Discard', () => {
             state.edits = {};
             state.explicitHudOverrides.clear();
             state.explicitGifOverrides.clear();
@@ -1576,27 +1601,15 @@
             close();
             proceed();
         });
-
-        const saveBtn = document.createElement('button');
-        saveBtn.type = 'button';
-        saveBtn.className = 'px-button';
-        saveBtn.style.color = 'var(--accent-green)';
-        saveBtn.style.borderColor = 'var(--accent-green)';
-        saveBtn.textContent = 'Save & Leave';
-        saveBtn.addEventListener('click', () => {
+        const save = button('px-button primary', 'Save', () => {
             close();
             onSave(proceed);
         });
-
-        actions.append(stayBtn, discardBtn, saveBtn);
-        body.appendChild(actions);
-        content.append(header, body);
-        backdrop.append(content);
+        node('div', 'unsaved-actions', content).append(stay, discard, save);
         // Clicking the dim backdrop keeps the user on the page (safe default).
         backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
         document.addEventListener('keydown', handleEsc);
-        document.body.appendChild(backdrop);
-        stayBtn.focus();
+        stay.focus();
     }
 
     function onDiscard() {
@@ -1672,6 +1685,20 @@
         });
     }
 
+    // The closest tile in the direction of an arrow key, whatever the grid.
+    function closestTile(target, tiles, key) {
+        const vertical = key === 'ArrowUp' || key === 'ArrowDown';
+        const offset = key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1;
+        const [along, across] = vertical ? ['top', 'left'] : ['left', 'top'];
+        const from = target.getBoundingClientRect();
+        const steps = Array.from(tiles, tile => {
+            const box = tile.getBoundingClientRect();
+            return {tile, ahead: (box[along] - from[along]) * offset, aside: Math.abs(box[across] - from[across])};
+        }).filter(step => step.ahead > 5 && (!vertical || step.aside < 5));
+        steps.sort((a, b) => a.ahead - b.ahead || a.aside - b.aside);
+        return steps[0]?.tile;
+    }
+
     // Sections are on the left, tabs are above and settings are below, so the
     // arrow keys move between them like a D-pad. Returns true if the key did so.
     function onSectionKey(key, target) {
@@ -1693,15 +1720,7 @@
         if (target.matches('.key-token')) return key === 'ArrowUp' && focusRow();
         const grid = target.matches('.setting-chip, .wishlist-item') && target.closest('.setting-chips, .wishlist-items');
         if (grid) {
-            // Step to the closest switch in that direction, whatever the grid.
-            const [along, across] = vertical ? ['top', 'left'] : ['left', 'top'];
-            const from = target.getBoundingClientRect();
-            const steps = Array.from(grid.querySelectorAll('.setting-chip, .wishlist-item'), chip => {
-                const box = chip.getBoundingClientRect();
-                return {chip, ahead: (box[along] - from[along]) * offset, aside: Math.abs(box[across] - from[across])};
-            }).filter(step => step.ahead > 5 && (!vertical || step.aside < 5));
-            steps.sort((a, b) => a.ahead - b.ahead || a.aside - b.aside);
-            return focusOn(steps[0]?.chip) || (offset < 0 && focusRow());
+            return focusOn(closestTile(target, grid.querySelectorAll('.setting-chip, .wishlist-item'), key)) || (offset < 0 && focusRow());
         }
         return false;
     }

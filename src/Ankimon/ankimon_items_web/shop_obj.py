@@ -1,5 +1,5 @@
-"""Unified shell window — Items (Mart + Bag), Ankidex, Profile, Team, Settings,
-Mobile, Backup Manager, and Update Manager all live in one QDialog.
+"""Unified shell window — Items (Mart + Bag), Ankidex, Profile, Team, Pokémon PC,
+Settings, Mobile, Backup Manager, and Update Manager all live in one QDialog.
 
 The same QWebEngineView swaps between screens by changing its URL. No
 window close/open flicker; the dropdown switcher in either screen calls back
@@ -72,7 +72,6 @@ except ImportError:  # dev helper not landed yet (thread-reload-and-misc-utils u
 
 
 from ..resources import (
-    csv_file_items_cost,
     csv_file_descriptions,
     icon_path,
 )
@@ -120,12 +119,20 @@ from ..functions.pokedex_functions import (
     _load_pokedex_cache,
     check_evolution_by_item,
     evolution_gender_allows,
+    evolution_item_matches,
+    evolution_target,
     evolution_time_allows,
+    load_items_cost_index,
+    normalize_item_identifier,
     return_id_for_item_name,
 )
 from ..business import calculate_cp_from_dict
 from ..functions.hp_recovery import heal_item_summary
-from ..functions.item_usage import is_berry_or_gem, is_unavailable_consumable
+from ..functions.item_usage import (
+    ONE_TIME_ITEMS,
+    is_berry_or_gem,
+    is_unavailable_consumable,
+)
 from ..ankimon_profile_web.profile_data import ProfileData
 from .. import update_notice
 from ..services import services
@@ -165,6 +172,7 @@ SCREEN_ANKIDEX = "ankidex"
 SCREEN_SETTINGS = "settings"
 SCREEN_PROFILE = "profile"
 SCREEN_TEAM = "team"
+SCREEN_PC = "pc"
 SCREEN_MOBILE = "mobile"
 SCREEN_HISTORY = "history"
 SCREEN_BACKUP = "backup_manager"
@@ -176,6 +184,7 @@ SPRITE_VISIBILITY_SCREENS = (
     SCREEN_SETTINGS,
     SCREEN_PROFILE,
     SCREEN_TEAM,
+    SCREEN_PC,
     SCREEN_MOBILE,
     SCREEN_HISTORY,
     SCREEN_BACKUP,
@@ -237,6 +246,10 @@ class NavBridge(QObject):
     @pyqtSlot()
     def openTeam(self):
         self._w.load_screen(SCREEN_TEAM)
+
+    @pyqtSlot()
+    def openPc(self):
+        self._w.load_screen(SCREEN_PC)
 
     @pyqtSlot()
     def openMobile(self):
@@ -1548,11 +1561,12 @@ class BackupBridge(QObject):
             token = self._context_token()
             worker_manager = copy(manager)
             worker_manager.backups_path = context.backups_path
-            # Developer mode keeps every backup that is recent enough.
+            # How many automatic backups stay. Developer mode keeps older ones
+            # too, for this many days.
             developer = manager.settings_obj.get("misc.developer_mode")
             retention = {
-                "count": None if developer else manager.MAX_BACKUPS,
-                "days": manager.MAX_BACKUP_AGE_DAYS,
+                "count": manager.MAX_BACKUPS,
+                "days": manager.MAX_BACKUP_AGE_DAYS if developer else None,
             }
         except Exception as error:
             return {"request_id": request_id, "error": str(error)}
@@ -2153,6 +2167,14 @@ class AnkimonItemsWeb(QDialog):
         # one window and one dropdown. Their data lives in ProfileData.
         self.profile_data = ProfileData(addon_dir, trainer_card, settings_obj, logger)
         self._pending_profile_action = None
+        from ..ankimon_pc_web.pc_bridge import PcBridge, visible_part
+        from ..ankimon_pc_web.pc_data import PcData
+
+        self.pc_data = PcData(self._lookup_description, visible_part)
+        # The Pokémon that the PC opens at its next push, such as one from a trade.
+        self.pending_pc_pokemon = None
+        # The setting that Settings puts the cursor on at its next push.
+        self._pending_setting = None
         # Live updates: map of screen -> bound method that pushes fresh data to
         # that screen. Only screens listed here react to gameplay events. To add
         # a new live screen (e.g. a Stats screen), add an entry here, a matching
@@ -2160,6 +2182,7 @@ class AnkimonItemsWeb(QDialog):
         # See ankimon_items_web/LIVE_UPDATES.md.
         self._live_refreshers = {
             SCREEN_PROFILE: self._push_profile_live,
+            SCREEN_PC: self._push_pc_live,
             SCREEN_MOBILE: self._push_mobile_live,
             SCREEN_HISTORY: self._push_history_live,
         }
@@ -2227,6 +2250,11 @@ class AnkimonItemsWeb(QDialog):
             SafeWebEnginePage(self.profile, SCREEN_TEAM, logger, self.webview_team)
         )
 
+        self.webview_pc = QWebEngineView()
+        self.webview_pc.setPage(
+            SafeWebEnginePage(self.profile, SCREEN_PC, logger, self.webview_pc)
+        )
+
         self.webview_mobile = QWebEngineView()
         self.webview_mobile.setPage(
             SafeWebEnginePage(self.profile, SCREEN_MOBILE, logger, self.webview_mobile)
@@ -2253,6 +2281,7 @@ class AnkimonItemsWeb(QDialog):
             SCREEN_SETTINGS: self.webview_settings,
             SCREEN_PROFILE: self.webview_profile,
             SCREEN_TEAM: self.webview_team,
+            SCREEN_PC: self.webview_pc,
             SCREEN_MOBILE: self.webview_mobile,
             SCREEN_HISTORY: self.webview_history,
             SCREEN_BACKUP: self.webview_backup,
@@ -2265,6 +2294,7 @@ class AnkimonItemsWeb(QDialog):
         self.settings_bridge = SettingsBridge(self)
         self.trainer_bridge = TrainerBridge(self)
         self.team_bridge = TeamBridge(self)
+        self.pc_bridge = PcBridge(self)
         self._mobile_bridge = MobileBridge(self)
         self.backup_bridge = BackupBridge(self)
         from ..pyobj.update_manager_web import UpdateManagerBridge
@@ -2278,6 +2308,7 @@ class AnkimonItemsWeb(QDialog):
             "settings": self.settings_bridge,
             "trainer": self.trainer_bridge,
             "team": self.team_bridge,
+            "pc": self.pc_bridge,
             "mobile": self._mobile_bridge,
             "backup": self.backup_bridge,
             "update": self.update_bridge,
@@ -2397,10 +2428,17 @@ class AnkimonItemsWeb(QDialog):
     # ------------------------------------------------------------------
     # Screen switching
     # ------------------------------------------------------------------
+    def open_setting(self, key):
+        """Open Settings with the cursor on one setting."""
+        self._pending_setting = key
+        self.load_screen(SCREEN_SETTINGS)
+
     def load_screen(self, screen):
         def do_load():
             if self.current_screen == SCREEN_BACKUP and screen != SCREEN_BACKUP:
                 self._retire_backup_confirmation()
+            if self.current_screen == SCREEN_PROFILE and screen != SCREEN_PROFILE:
+                self._close_profile_sprite_chooser()
             self.current_screen = screen
             if screen == SCREEN_ITEMS:
                 target_view = self.webview_items
@@ -2417,6 +2455,9 @@ class AnkimonItemsWeb(QDialog):
             elif screen == SCREEN_TEAM:
                 target_view = self.webview_team
                 path = self.addon_dir / "ankimon_profile_web" / "team.html"
+            elif screen == SCREEN_PC:
+                target_view = self.webview_pc
+                path = self.addon_dir / "ankimon_pc_web" / "pc.html"
             elif screen == SCREEN_MOBILE:
                 target_view = self.webview_mobile
                 path = self.addon_dir / "ankimon_mobile_web" / "mobile.html"
@@ -2564,7 +2605,8 @@ class AnkimonItemsWeb(QDialog):
             js = f"if (window.initializeAnkidex) window.initializeAnkidex({json.dumps(data)});"
             self.webview_ankidex.page().runJavaScript(js)
         elif self.current_screen == SCREEN_SETTINGS:
-            data = self.get_settings_data()
+            data = {**self.get_settings_data(), "show": self._pending_setting}
+            self._pending_setting = None
             js = f"if (window.initializeSettings) window.initializeSettings({json.dumps(data)});"
             self.webview_settings.page().runJavaScript(js)
         elif self.current_screen == SCREEN_PROFILE:
@@ -2577,6 +2619,13 @@ class AnkimonItemsWeb(QDialog):
                 f"if (window.initializeTeam) window.initializeTeam({json.dumps(data)});"
             )
             self.webview_team.page().runJavaScript(js)
+        elif self.current_screen == SCREEN_PC:
+            # The page asks for the box and the Pokémon that it shows.
+            self.pc_data.forget()
+            data = {"show": self.pending_pc_pokemon}
+            self.pending_pc_pokemon = None
+            js = f"if (window.initializePc) window.initializePc({json.dumps(data)});"
+            self.webview_pc.page().runJavaScript(js)
         elif self.current_screen == SCREEN_MOBILE:
             data = self._mobile_bridge.getMobileStatus()
             js = f"if (window.initializeMobile) window.initializeMobile({json.dumps(data)});"
@@ -2612,12 +2661,8 @@ class AnkimonItemsWeb(QDialog):
         """Refresh whichever screen is currently showing after a gameplay event,
         **iff** it supports live updates.
 
-        Today the only in-process caller is ``getBulkResolveProgress`` (after a
-        bulk mobile auto-resolve). This is also the intended entry point for a
-        future ``singletons.notify_stats_changed()`` bridge that would fan real
-        catch / XP / cash write-sites here — that bridge is a deferred seam (see
-        ``singletons.py`` and ``LIVE_UPDATES.md``) and is NOT wired yet, so
-        gameplay outside the bulk-resolve path does not live-refresh a shell.
+        Gameplay reaches this through ``singletons.notify_stats_changed()``, and
+        ``getBulkResolveProgress`` calls it after a bulk mobile auto-resolve.
 
         Cheap and safe to call from anywhere on the GUI thread: a no-op unless
         the window is visible, the current screen is fully loaded, and that
@@ -2690,10 +2735,14 @@ class AnkimonItemsWeb(QDialog):
                 )
 
     def show_painted_sprites(self):
-        """Have the team page load animations that were just painted."""
+        """Have the Team and PC pages load animations that were just painted."""
         if SCREEN_TEAM in self.ready_screens:
             self.webview_team.page().runJavaScript(
                 "if (window.refreshTeamSprites) window.refreshTeamSprites();"
+            )
+        if SCREEN_PC in self.ready_screens:
+            self.webview_pc.page().runJavaScript(
+                "if (window.refreshPcSprites) window.refreshPcSprites();"
             )
 
     def _push_profile_live(self):
@@ -2706,6 +2755,17 @@ class AnkimonItemsWeb(QDialog):
             f"window.liveRefreshProfile({json.dumps(data)});"
         )
         self.webview_profile.page().runJavaScript(js)
+
+    def _push_pc_live(self):
+        """Have the PC ask again for what it shows, such as after a catch."""
+        self.pc_data.recheck()
+        if self.pending_pc_pokemon is not None:
+            # Only this. A refresh right after it would open the old box again.
+            self.push_screen_data()
+            return
+        self.webview_pc.page().runJavaScript(
+            "if (window.liveRefreshPc) window.liveRefreshPc();"
+        )
 
     def _push_mobile_live(self):
         """Push a full Mobile reviews refresh when stats or pending reviews change."""
@@ -2777,18 +2837,36 @@ class AnkimonItemsWeb(QDialog):
             "if (window.retireBackupConfirmation) window.retireBackupConfirmation();"
         )
 
+    def _close_profile_sprite_chooser(self):
+        # The first getProfile() may still be waiting for the page to load.
+        if self._pending_profile_action == "sprite":
+            self._pending_profile_action = None
+        # Running JS on an unused page starts a Chromium renderer.
+        if SCREEN_PROFILE not in self.loaded_screens:
+            return
+        view = getattr(self, "webview_profile", None)
+        page = view.page() if view is not None else None
+        if page is not None:
+            page.runJavaScript("window.closeChooser && window.closeChooser();")
+
     def closeEvent(self, event):
+        self.update_bridge.forget_prompt()  # Before the close can be put off
         if self.update_bridge.defer_close_for_sprite_update():
             event.ignore()
             return
         self._retire_backup_confirmation()
+        self._close_profile_sprite_chooser()
         if self.current_screen == SCREEN_ANKIDEX:
             self._save_ankidex_prefs()
         self._save_geometry()
         super().closeEvent(event)
 
     def hideEvent(self, event):
+        if not event.spontaneous():  # Minimized is still open.
+            self.update_bridge.forget_prompt()
         self._retire_backup_confirmation()
+        if not event.spontaneous():
+            self._close_profile_sprite_chooser()
         self._save_geometry()
         super().hideEvent(event)
 
@@ -2938,6 +3016,7 @@ class AnkimonItemsWeb(QDialog):
                         {
                             "name": _holder_name(pkm),
                             "individual_id": pkm.get("individual_id"),
+                            "shiny": bool(pkm.get("shiny")),
                         }
                     )
         except Exception as e:
@@ -3150,6 +3229,8 @@ class AnkimonItemsWeb(QDialog):
 
     def _categorize(self, name, is_tm):
         """Bucket items into the same groups the legacy bag exposed."""
+        from ..functions import encounter_data, rotom
+
         if is_tm:
             return "tm"
         # Only fold the lookup. The serialized name identifies the SQLite row.
@@ -3158,8 +3239,10 @@ class AnkimonItemsWeb(QDialog):
         if bag is not None:
             if name in getattr(bag, "hp_heal_items", {}):
                 return "heal"
-            if name in getattr(bag, "fossil_pokemon", {}):
+            if name in encounter_data.FOSSIL_HALVES or name in getattr(bag, "fossil_pokemon", {}):
                 return "fossil"
+            if name == rotom.CATALOG:
+                return "form"
             # Smoke Ball is also in pokeball_chances. Match dispatch_use.
             if name in getattr(bag, "escape_items", {}):
                 return "escape"
@@ -3171,13 +3254,24 @@ class AnkimonItemsWeb(QDialog):
                 return "ev"
         return "other"
 
+    @staticmethod
+    def _items_csv_row(name):
+        """The items.csv row for an item, or None.
+
+        Item names come from sprite filenames, two of which are capitalized
+        (Black-Augurite, Peat-Block), so the lookup folds the name exactly as
+        utils.get_item_price does. A raw match here would sell them for 0.
+        """
+        folded = normalize_item_identifier(name)
+        return load_items_cost_index().get(folded) if folded else None
+
     def _lookup_price(self, name):
-        entry = self._items_csv.get(name)
-        return entry["cost"] if entry else 0
+        row = self._items_csv_row(name)
+        return (self._coerce_int(row.get("cost")) or 0) if row else 0
 
     def _lookup_description(self, name):
-        entry = self._items_csv.get(name)
-        if not entry:
+        row = self._items_csv_row(name)
+        if not row:
             return None
         try:
             settings = self.shop_manager.settings_obj
@@ -3188,29 +3282,7 @@ class AnkimonItemsWeb(QDialog):
             lang = 9
         if lang == 14:  # es_latam → fall back to es per legacy behaviour
             lang = 7
-        return self._descriptions.get((entry["id"], lang))
-
-    @property
-    def _items_csv(self):
-        """{identifier: {"id": int, "cost": int}} — items.csv loaded once."""
-        cached = getattr(self, "_items_csv_cache", None)
-        if cached is not None:
-            return cached
-        index = {}
-        try:
-            with open(csv_file_items_cost, mode="r", newline="", encoding="utf-8") as f:
-                for row in csv.DictReader(f):
-                    try:
-                        index[row["identifier"]] = {
-                            "id": int(row["id"]),
-                            "cost": int(row["cost"]),
-                        }
-                    except (KeyError, ValueError):
-                        continue
-        except OSError:
-            pass
-        self._items_csv_cache = index
-        return index
+        return self._descriptions.get((self._coerce_int(row.get("id")), lang))
 
     @property
     def _descriptions(self):
@@ -3257,7 +3329,7 @@ class AnkimonItemsWeb(QDialog):
         price = int(item.get("price") or 0)
         cash = int(self.shop_manager.get_callback("trainer.cash") or 0)
 
-        if (is_tm or item_name.lower() == "shiny-charm") and item.get(
+        if (is_tm or item_name.lower() in ONE_TIME_ITEMS) and item.get(
             "owned_quantity", 0
         ) > 0:
             return {"ok": False, "message": f"{ui_name} is already owned."}
@@ -3271,7 +3343,7 @@ class AnkimonItemsWeb(QDialog):
             self.shop_manager.set_callback("trainer.cash", cash)
             return {"ok": False, "message": f"Purchase failed: {e}"}
 
-        return {"ok": True, "message": f"Bought {ui_name} for {price}¥"}
+        return {"ok": True, "message": f"Bought {ui_name} for {price:,}¥"}
 
     def handle_reroll(self):
         sm = self.shop_manager
@@ -3311,7 +3383,7 @@ class AnkimonItemsWeb(QDialog):
         except Exception as e:
             return {"ok": False, "message": f"Reroll failed: {e}"}
 
-        return {"ok": True, "message": f"Rerolled stock for {cost}¥"}
+        return {"ok": True, "message": f"Rerolled stock for {cost:,}¥"}
 
     def handle_use(self, item_name):
         item = self._find_serialized(item_name)
@@ -3357,15 +3429,18 @@ class AnkimonItemsWeb(QDialog):
           for repeated opens with non-evolution items.
         """
         # Determine if we need specific eligibility data
-        is_evo_item = False
+        is_evo_item = is_form_item = False
         if item_name:
             # We assume non-TM here; if it was a TM, useItemOnPokemon wouldn't be called.
-            is_evo_item = self._categorize(item_name, False) == "evolution"
+            category = self._categorize(item_name, False)
+            is_evo_item = category == "evolution"
+            is_form_item = category == "form"
+        is_picky = is_evo_item or is_form_item
 
         cached = getattr(self, "_pokemon_choices_cache", None)
         # If not an evolution item, we can safely return the base cache (if it exists).
         # This keeps the "Give Item" picker snappy even with 10k+ Pokémon.
-        if not is_evo_item and cached is not None:
+        if not is_picky and cached is not None:
             return cached
 
         try:
@@ -3386,7 +3461,9 @@ class AnkimonItemsWeb(QDialog):
             main_individual_id = getattr(bag.main_pokemon, "individual_id", None)
 
         pokedex_data = _load_pokedex_cache()
+        from ..functions import rotom
         from ..functions.pokedex_functions import (
+            add_form_to_name,
             get_pretty_name_for_name,
             resolve_display_name,
             search_pokedex_by_id,
@@ -3443,7 +3520,7 @@ class AnkimonItemsWeb(QDialog):
                     "id": individual_id,
                     "p": pokedex_id or 0,
                     "b": base_id or 0,
-                    "n": species_name,
+                    "n": add_form_to_name(species_name, pokedex_id),
                     "l": int(level) if level is not None else None,
                     "cp": calculate_cp_from_dict(data),
                 }
@@ -3453,7 +3530,7 @@ class AnkimonItemsWeb(QDialog):
                     entry["m"] = 1
                 if held_item:
                     entry["h"] = held_item
-                if display_name != species_name:
+                if display_name not in (species_name, entry["n"]):
                     entry["nk"] = display_name
                 # Keep both internal and formatted English names searchable
                 # without displaying autogenerated nicknames as custom names.
@@ -3466,6 +3543,9 @@ class AnkimonItemsWeb(QDialog):
                         seen_names.add(alias.casefold())
                 if aliases:
                     entry["a"] = " ".join(aliases)
+
+                if is_form_item and pokedex_id in rotom.DEVICES:
+                    entry["e"] = 1
 
                 # Evolution eligibility (Optimized inline to avoid file I/O)
                 if is_evo_item and item_name and p_details:
@@ -3481,17 +3561,7 @@ class AnkimonItemsWeb(QDialog):
                     evo_list = p_details.get("evos")
                     if evo_list:
                         for target_evo_name in evo_list:
-                            normalized_target = (
-                                target_evo_name.lower()
-                                .replace(" ", "")
-                                .replace("-", "")
-                                .replace("'", "")
-                                .replace(".", "")
-                                .replace(":", "")
-                            )
-                            target_data = pokedex_data.get(
-                                normalized_target
-                            ) or pokedex_data.get(target_evo_name.lower())
+                            target_data = evolution_target(pokedex_data, target_evo_name)
 
                             if target_data and target_data.get("evoType") in (
                                 "useItem",
@@ -3512,30 +3582,7 @@ class AnkimonItemsWeb(QDialog):
                                 # applying the item directly. Omitting it hid every one of
                                 # them from this picker, which shop.js filters to e === 1.
                                 #
-                                # Normalize both sides by stripping spaces, hyphens and
-                                # apostrophes so pokedex.json display names (e.g.
-                                # "King's Rock") match items.csv identifiers (e.g.
-                                # "kings-rock"), which drop the apostrophe. This is a
-                                # LOOSER fold than pokedex_functions.normalize_item_identifier:
-                                # it also strips hyphens (so "up-grade" and "upgrade" meet)
-                                # but does no NFKD or U+2019 folding. Deliberately separate —
-                                # it matches pokedex.json evoItem names, not items.csv keys —
-                                # so do not "unify" the two without checking both call sites.
-                                required_item = (
-                                    (target_data.get("evoItem") or "")
-                                    .lower()
-                                    .replace(" ", "")
-                                    .replace("-", "")
-                                    .replace("'", "")
-                                )
-                                normalized_item_name = (
-                                    (item_name or "")
-                                    .lower()
-                                    .replace(" ", "")
-                                    .replace("-", "")
-                                    .replace("'", "")
-                                )
-                                if required_item == normalized_item_name:
+                                if evolution_item_matches(target_data, item_name):
                                     # Region ranks targets in check_evolution_by_item.
                                     # It never disqualifies the source Pokémon, even
                                     # for a target tagged Hisui like Kleavor (#1005).
@@ -3563,7 +3610,7 @@ class AnkimonItemsWeb(QDialog):
         )
         result = {"choices": choices}
         # Update the base cache if this was a non-evolution run.
-        if not is_evo_item:
+        if not is_picky:
             self._pokemon_choices_cache = result
         return result
 
@@ -3593,6 +3640,8 @@ class AnkimonItemsWeb(QDialog):
         # so invalidate up front regardless of which path runs.
         self._invalidate_pokemon_cache()
         try:
+            if item.get("category") == "form":
+                return bag.change_rotom(individual_id)
             if item.get("category") == "evolution":
                 # Check_Evo_Item needs the pre-evo's pokedex id to match
                 # against the evolution table. Pull it from the proven
@@ -3651,17 +3700,6 @@ class AnkimonItemsWeb(QDialog):
             # Refresh open legacy item bag if it exists
             if self.item_window is not None:
                 self.item_window.renewWidgets()
-
-            # Also refresh an already-open PC Box window. Peek the registry
-            # (services.pokemon_pc) rather than importing the lazy ``pokemon_pc``
-            # proxy — that proxy would CONSTRUCT a brand-new PC window (and a Test
-            # window) when none is open, so is_alive() would always be True and
-            # we'd force an unwanted build. Mirrors singletons.swap_ankimon_account.
-            from ..utils import is_alive
-
-            pc = services.pokemon_pc
-            if is_alive(pc):
-                pc.refresh_gui()
 
             return {
                 "ok": True,
@@ -4046,12 +4084,6 @@ class AnkimonItemsWeb(QDialog):
     def _refresh_native_windows(self):
         from ..utils import is_alive
         from .. import singletons
-
-        try:
-            if is_alive(services.pokemon_pc):
-                services.pokemon_pc.refresh_gui()
-        except Exception:
-            pass
 
         try:
             if is_alive(services.reviewer):

@@ -245,6 +245,12 @@ const WreckTools = (() => {
         context.rect(left, top + step, width, height - 2 * step);
         context.clip();
         fill(style.backgroundColor, left, top, width, height);
+        // The open section has its plate over its line, both in the background.
+        if (style.backgroundSize.startsWith('calc(100% - ')) {
+            const plate = style.getPropertyValue('--plate').trim(), edge = 2 + step;
+            fill(plate, left + 2, top + edge, width - 4, height - 2 * edge);
+            fill(plate, left + edge, top + 2, width - 2 * edge, height - 4);
+        }
         const [, color, line] = style.boxShadow.match(/^(rgb.*?\)) 0px 0px 0px (\d+)px inset/) || [];
         context.strokeStyle = color;
         context.lineWidth = line * 2;
@@ -291,7 +297,15 @@ const WreckTools = (() => {
                 continue;
             }
             const box = node.getBoundingClientRect();
-            if (node.tagName !== 'IMG') paintBox(context, style, box);
+            if (node.tagName !== 'IMG') {
+                paintBox(context, style, box);
+                // A button is its line, and the plate inside it is a pseudo-element.
+                const plate = node.matches('.px-button') && getComputedStyle(node, '::before');
+                if (plate && plate.content !== 'none') {
+                    const {left, top, right, bottom, width, height} = box;
+                    paintBox(context, plate, {left: left + 2, top: top + 2, right: right - 2, bottom: bottom - 2, width: width - 4, height: height - 4});
+                }
+            }
             else if (node.naturalWidth) {
                 const scale = Math.min(box.width / node.naturalWidth, box.height / node.naturalHeight);
                 const [w, h] = [node.naturalWidth * scale, node.naturalHeight * scale];
@@ -300,7 +314,7 @@ const WreckTools = (() => {
                 context.globalAlpha = 1;
             }
             // CSS writes "In battle" on the tile of the attacker.
-            const words = node.matches('.active-selected .replay-member-line') && getComputedStyle(node, '::after');
+            const words = node.matches('.chosen .replay-member-line') && getComputedStyle(node, '::after');
             if (words) paintText(context, words, words.content.slice(1, -1), box.left, box.top);
         }
         return canvas;

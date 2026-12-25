@@ -53,6 +53,7 @@ SCREENS = {
             "update_manager.css",
         ),
         ("team", "ankimon_profile_web", "team.html", "team.js", "team.css"),
+        ("pc", "ankimon_pc_web", "pc.html", "pc.js evolution.js", "pc.css"),
         (
             "mobile",
             "ankimon_mobile_web",
@@ -87,6 +88,26 @@ def test_every_part_is_documented_and_shown():
         assert not unknown, f"{name} uses parts that pixel-ui.css lacks: {unknown}"
 
 
+def test_every_modifier_is_documented_and_shown():
+    css = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
+    modifiers = set(re.findall(r"\.px-[a-z]+(?::is\()?\.(?!px)([a-z]+)", css))
+    assert {"primary", "chosen", "framed", "used"} <= modifiers
+    for name in modifiers - {"over"}:  # pixel-menu.js adds that one by itself.
+        assert f"`{name}`" in GUIDE, f"describe {name} in docs/design-system.md"
+        assert re.search(rf'class="px-[^"]*\b{name}\b', EXAMPLES), (
+            f"show {name} in docs/design-system/index.html"
+        )
+
+
+@pytest.mark.parametrize("name", [*SCREENS, "pixel-shell"])
+def test_a_line_follows_its_corners(name):
+    """Stepped corners cut an inset shadow open. ``--box`` draws a line that is whole."""
+    sheet = LAYOUTS.get(name, f"{name}.css")
+    layout = next(WEB.rglob(sheet)).read_text(encoding="utf-8")
+    broken = re.findall(r"box-shadow:\s*inset 0 0 0 \d+px[^;]*", layout)
+    assert not broken, f"use background: var(--box) in {name}: {broken}"
+
+
 @pytest.mark.parametrize("name", SCREENS)
 def test_screens_use_the_shared_stylesheet(name):
     page, _script, layout = SCREENS[name]
@@ -96,7 +117,7 @@ def test_screens_use_the_shared_stylesheet(name):
     assert not re.search(r'(?:href|src)="(?:https?:)?//', page), "Qt can block it"
 
 
-@pytest.mark.parametrize("name", ["settings", "items", "mobile", "history"])
+@pytest.mark.parametrize("name", ["settings", "items", "pc", "mobile", "history"])
 def test_shared_layout_loads_between_the_parts_and_the_page(name):
     page = SCREENS[name][0]
     sheets = re.findall(r'<link rel="stylesheet" href="([^"?]+)', page)
@@ -104,8 +125,8 @@ def test_shared_layout_loads_between_the_parts_and_the_page(name):
     shell, layout = sheets[pixel + 1 : pixel + 3]
     assert shell.split("/")[-1] == "pixel-shell.css" and layout == LAYOUTS[name]
     assert "page-title" in page
-    # Items explains things in a panel instead of the dialogue box.
-    assert ("page-panel" if name == "items" else "page-help") in page
+    # Items and the PC explain things in a panel instead of the dialogue box.
+    assert ("page-panel" if name in ("items", "pc") else "page-help") in page
 
 
 @pytest.mark.parametrize("name", SCREENS)
@@ -121,6 +142,15 @@ def test_dropdowns_open_the_pixel_menu(name):
     assert "innerHTML" not in menu, "a choice can be a name from a save"
 
 
+@pytest.mark.parametrize("name", SCREENS)
+def test_charts_load_their_script(name):
+    page, script, _layout = SCREENS[name]
+    if "px-chart" in page + script:
+        scripts = re.findall(r'<script src="([^"?]+)', page)
+        assert scripts.index("../web/pixel-chart.js") < len(scripts) - 1
+        assert "pixelChart(" in script
+
+
 def test_shell_menu_needs_no_other_stylesheet():
     """Its colors must exist on a screen that loads only the pixel UI."""
     missing = set(re.findall(r"var\((--[\w-]+)\)", MENU_CSS)) - set(
@@ -129,11 +159,21 @@ def test_shell_menu_needs_no_other_stylesheet():
     assert not missing, f"add a fallback in nav-switcher.css: {missing}"
 
 
+@pytest.mark.parametrize("name", SCREENS)
+def test_buttons_look_the_same_on_every_screen(name):
+    """A page may size and place a px-button, but not draw it."""
+    layout = re.sub(r"/\*.*?\*/", "", SCREENS[name][2], flags=re.S)
+    for selector, rules in re.findall(r"([^{}]*\.px-button[^{}]*)\{([^}]*)\}", layout):
+        drawn = re.findall(r"(?:^|;)\s*(background|box-shadow|clip-path|--step)", rules)
+        assert not drawn, f"{selector.strip()} sets {drawn}"
+
+
 def test_corners_are_stepped_and_nothing_loads_from_the_internet():
     layouts = {f"{name}.css": files[2] for name, files in SCREENS.items()}
     parts = (WEB / "ankimon_manager_web" / "update_manager").rglob("*.css")
     layouts.update({path.name: path.read_text(encoding="utf-8") for path in parts})
     layouts |= {"nav-switcher.css": MENU_CSS, "pixel-shell.css": SHELL_CSS}
+    layouts |= {f"{name}.html": files[0] for name, files in SCREENS.items()}
     for name, text in {"pixel-ui.css": CSS, **layouts}.items():
         radii = set(re.findall(r"border-radius:\s*([^;]+);", text)) - {"0"}
         assert not radii, f"{name} rounds a corner: {radii}"
@@ -141,10 +181,20 @@ def test_corners_are_stepped_and_nothing_loads_from_the_internet():
         assert not remote, f"{name} loads {remote}"
 
 
+def test_fonts_ship_with_their_license():
+    files = re.findall(r'url\("((?:fonts|assetts)/[^"]+)"\)', CSS)
+    assert {"fonts/outfit-latin.woff2", "fonts/alegreya-italic.woff2"} < set(files)
+    for file in files:
+        assert (WEB / "web" / file).stat().st_size > 1_000, file
+    licenses = [path.read_text("utf-8") for path in (WEB / "web/fonts").glob("OFL*")]
+    for font in ("Outfit", "Alegreya"):
+        assert any(f"The {font} Project Authors" in text for text in licenses), font
+
+
 def test_exported_card_uses_the_font_that_ships():
     """A canvas falls back to a system font without a word if the name is wrong."""
     card = (WEB / "ankimon_profile_web" / "trainer-card.js").read_text(encoding="utf-8")
-    [family] = re.findall(r'@font-face \{\s*font-family: "([^"]+)"', CSS)
+    family = re.findall(r'@font-face \{\s*font-family: "([^"]+)"', CSS)[0]
     fonts = re.findall(r"px (?:\"([^\"]+)\"|(\w+))[^`]*`", card)
     assert len(fonts) == 2 and {quoted for quoted, _bare in fonts} == {family}, fonts
 

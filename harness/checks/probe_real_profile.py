@@ -7,6 +7,7 @@ Starts on a new trainer's save and drives the real page with real key presses:
 * the sprite chooser searches, filters through the pixel menu, cancels and saves;
 * both changes are still there after the page is loaded again;
 * a catch, XP, cash and a badge reach the open page, even during a rename;
+* the name of a shiny Pokémon is in foil, in its tile and in the dialogue box;
 * Export card copies and saves a picture and awards its badge once;
 * long names never push a panel or a name past its edge, at five window widths;
 * Manage opens Team, and the arrow keys reach every part at three window sizes;
@@ -114,11 +115,11 @@ def _check_new_profile(profile):
     page_text = profile.text(".app-container")
     for placeholder in ("Restart", "undefined", "null", "NaN"):
         assert placeholder not in page_text, placeholder
-    profile.wait_for_text("[data-stat=cash]", "0 ¥")
+    profile.wait_for_text("[data-stat=cash]", "0¥")
     profile.wait_for_text("[data-stat=caught]", "0")
     profile.wait_for_text("[data-stat=rate]", "—")
-    profile.wait_for_text("[data-part=team-count]", "0 of 6")
-    profile.wait_for_text("#badge-summary", "0 of 21 earned")
+    profile.wait_for_text("[data-part=team-count]", "0/6")
+    profile.wait_for_text("#badge-summary", "0/21 earned")
     assert (
         profile.js("document.querySelectorAll('[data-part=unearned] .badge').length")
         == 21
@@ -186,7 +187,25 @@ def _check_sprite_chooser(profile, settings):
     )
     assert generations == ["4"], generations
     profile.click("#sprite-cancel")
-    profile.wait(closed, "Cancel did not close the chooser")
+    profile.wait(closed, "Close did not close the chooser")
+
+    # After restoring a minimized window, WebEngine can omit focusout.
+    # Block it here so every platform exercises that case.
+    profile.click("[data-action=sprite]")
+    profile.js("document.getElementById('sprite-gen').focus()")
+    profile.press(Qt.Key.Key_Down)
+    profile.wait(menu_is_open, "the generation filter did not open")
+    profile.js("""
+        document.querySelector('#sprite-modal .px-menu').addEventListener(
+            'focusout', event => event.stopPropagation()
+        )
+    """)
+    assert profile.window.close()
+    profile.window.show()
+    profile.wait(closed, "the chooser survived closing the window")
+    assert not profile.js(menu_is_open), "a hidden filter would swallow the next click"
+    assert profile.js("!document.querySelector('#sprite-gen[aria-expanded]')")
+    assert profile.js("!document.querySelector('.app-container').inert")
 
     profile.click("[data-action=sprite]")
     profile.press("misty", Qt.Key.Key_Down)
@@ -222,15 +241,15 @@ def _check_live_updates(profile, session):
     services.trainer_card.gain_xp("legendary")
     notify_stats_changed()
 
-    profile.wait_for_text("[data-stat=cash]", "4,860 ¥")
+    profile.wait_for_text("[data-stat=cash]", "4,860¥")
     profile.wait_for_text("[data-stat=caught]", "2")
     profile.wait_for_text("[data-stat=dex]", "2")
     profile.wait_for_text("[data-stat=shinies]", "1")
     profile.wait_for_text("[data-stat=rate]", "1 in 2")
     profile.wait_for_text("[data-stat=total]", "120")
-    profile.wait_for_text("[data-part=level]", "Level 3")
-    profile.wait_for_text("[data-part=team-count]", "1 of 6")
-    profile.wait_for_text("#badge-summary", "1 of 21 earned")
+    profile.wait_for_text("[data-part=level]", "Lv 3")
+    profile.wait_for_text("[data-part=team-count]", "1/6")
+    profile.wait_for_text("#badge-summary", "1/21 earned")
     assert profile.js("document.activeElement.value") == "Half-typed", (
         "a live update interrupted the rename"
     )
@@ -238,7 +257,14 @@ def _check_live_updates(profile, session):
     names = profile.js(
         "Array.from(document.querySelectorAll('[data-part=recent] b'), b => b.textContent)"
     )
-    assert names == ["Pikachu", "Charmander"], names
+    # Only screen readers get the word. The name itself is in foil.
+    assert names == ["Pikachu", "Shiny Charmander"], names
+    assert profile.js(
+        "document.querySelector('[data-part=recent] .px-shiny').lastChild.data"
+    ) == "Charmander"
+    profile.js("document.querySelectorAll('[data-part=recent] .mon')[1].focus()")
+    profile.wait_for_text("#help-text", "Shiny Charmander, Lv 9.")
+    profile.wait_for_text("#help-text .px-shiny", "Shiny Charmander")
 
 
 def _check_export(profile, session):
@@ -271,7 +297,7 @@ def _check_export(profile, session):
         assert ("New badge" in profile.js(detail)) == (count == 1)
         assert get_achieved_badges().count(SHOW_OFF_BADGE) == 1
         profile.js(f"{message[:-12]}.textContent = ''")
-    profile.wait_for_text("#badge-summary", "2 of 21 earned")
+    profile.wait_for_text("#badge-summary", "2/21 earned")
 
 
 def _check_arrow_keys(profile, window):
@@ -321,6 +347,11 @@ def _check_arrow_keys(profile, window):
     for (width, height), tabs in SIZES.items():
         window.resize(width, height)
         profile.wait(f"innerWidth === {width}", f"the page is not {width} px wide")
+        profile.wait(
+            f"Array.from(document.querySelectorAll('.px-tab'))"
+            f".filter(e => e.getClientRects().length).length === {len(tabs)}",
+            f"tabs did not settle for width {width}",
+        )
         result = profile.js(walk)
         expected = {"tabs": tabs, "covered": [], "missed": [], "wide": False}
         assert result == expected, (width, result)

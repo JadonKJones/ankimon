@@ -12,6 +12,7 @@ three window sizes that docs/design-system.md asks for.
 import json
 import os
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -228,7 +229,7 @@ def main():
         patch.object(updater, "_download_branch_zip", return_value=None) as branch,
         patch.object(updater, "_fetch_gitignore_patterns", return_value=[]),
         patch.object(updater, "_fetch_submodule_sha", return_value=None),
-        patch.object(updater, "_download_and_extract_submodule"),
+        patch.object(updater, "_engine_files", return_value=nullcontext({})),
         patch.object(updater, "stamp_addon_mod"),
         patch.object(
             sprite_updater, "update_sprites_with_version", return_value=True
@@ -239,7 +240,7 @@ def main():
         window.show()
         wait("document.querySelector('#release-value')?.textContent === '2.5.2-E'")
         assert text("#installed-version") == "2.5.2-E"
-        assert text("#installed-from") == "Experimental · 18 Dec 2026"
+        assert text("#installed-from") == "Experimental 18 Dec 2026"
         assert text("#update-question") == "You’re up to date"
         assert not shown("#latest-release-btn")
         capture("experimental")
@@ -249,7 +250,7 @@ def main():
         assert js("document.querySelector('#channel-select').value") == "experimental"
         assert text("#latest-release-btn") == "Install 2.03"
         assert js(
-            "[...document.querySelectorAll('#release-select [role=option] span')].map(el => el.textContent)"
+            "[...document.querySelectorAll('#release-select [role=option] .px-name')].map(el => el.textContent)"
         ) == ["2.03", "2.0"]
         assert text("#update-question").startswith("2.03 is older than your 2.5.2-E.")
         capture("stable")
@@ -410,9 +411,7 @@ def main():
                 field.dispatchEvent(new Event('input'));
             }})()""")
 
-        highlighted = (
-            "document.querySelector('#source-target .is-active')?.dataset.value"
-        )
+        highlighted = "document.querySelector('#source-target .current')?.dataset.value"
         click("#source-target-trigger")
         search("1180")
         wait(
@@ -422,6 +421,15 @@ def main():
         # the number. It is asked for once.
         search("111")
         assert js(highlighted) == "1111"
+        # The choice is marked by the gold cursor alone, for the mouse as well.
+        assert js("""(() => {
+            const [option] = document.querySelectorAll('#source-target [role=option]');
+            option.classList.remove('current');
+            option.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', bubbles: true }));
+            const cursor = getComputedStyle(option.querySelector('.px-name'), '::before');
+            return option.classList.contains('current') && cursor.content !== 'none'
+                && getComputedStyle(option).backgroundColor === 'rgba(0, 0, 0, 0)';
+        })()""")
         wait(f"{highlighted} === '111'")
         press("Enter")
         assert text("#source-target-value") == "#111"
@@ -463,6 +471,178 @@ def main():
         click('[data-tab="releases"]')
         assert js("document.querySelector('#github-token').value") == ""
         click('[data-tab="developer"]')
+
+        # A Mac whose keychain is locked: the page asks before macOS does.
+        api_module = web.github_api
+        keep, refusal, entries = "#github-token-keep", [], {}
+
+        def credential(account, value=None):
+            if value and refusal:
+                raise refusal[0]
+            if value:
+                entries[account] = value
+            return entries.pop(account, "") if value == "" else entries.get(account, "")
+
+        def unlock_keychain(lock_first=False):
+            if refusal and str(refusal[-1]) != "Keychain locked":
+                raise refusal[-1]
+            refusal.clear()
+
+        def save_token():
+            js("""(() => {
+                const field = document.querySelector('#github-token');
+                field.value = 'example';
+                field.dispatchEvent(new Event('input'));
+            })()""")
+            wait("!document.querySelector('#github-token-save').disabled")
+            click("#github-token-save")
+
+        closed = "document.querySelector('#update-modal').classList.contains('hidden')"
+        focused = "document.activeElement.id"
+        with (
+            patch.object(api_module, "credential", credential),
+            patch.object(api_module, "unlock_keychain", unlock_keychain),
+            patch.object(
+                api_module,
+                "change_token",
+                lambda token: api_module.access.replace(token) or "",
+            ),
+        ):
+            # Another system's store has nothing to unlock, and no password helps
+            # after another error of the keychain.
+            for reason in ("Secret Service error 1", "Keychain error -25307"):
+                refusal[:] = [api_module.StoreError(reason)]
+                save_token()
+                wait(
+                    f"document.querySelector('#github-token-feedback').textContent.includes({json.dumps(reason)})"
+                )
+                wait("!document.querySelector('#github-token-remove').disabled")
+                assert js(closed) and not shown(keep), reason
+
+            refusal[:] = [api_module.StoreError("Keychain locked")]
+            save_token()
+            wait("!" + closed)
+            assert text("#modal-title") == "How long should Ankimon keep it?"
+            assert js(focused) == "keep-forever"
+            for width, height in SIZES:
+                window.resize(width, height)
+                wait(f"innerWidth === {width}")
+                assert js("""['.update-modal-card', '#keep-until-restart'].every((part) => {
+                    const box = document.querySelector(part).getBoundingClientRect();
+                    return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth;
+                })"""), ("keep token", width, height)
+            window.resize(1180, 720)
+            wait("innerWidth === 1180")
+            capture("keep-token")
+            for key_name, row in (
+                ("ArrowDown", "until-restart"),
+                ("ArrowUp", "forever"),
+            ):
+                press(key_name)
+                assert js(focused) == f"keep-{row}"
+                assert (
+                    js("document.querySelector('#modal-message .current button').id")
+                    == f"keep-{row}"
+                )
+
+            # Refused for another reason, cancelled, closed, and asked again.
+            for number, answer, line in (
+                (-25308, "-25308", "Could not save the token (Keychain error -25308)."),
+                (-128, "Your keychain is still locked", "Saved until Anki restarts."),
+            ):
+                refusal[1:] = [api_module.StoreError(f"Keychain error {number}")]
+                click("#keep-forever")
+                wait(
+                    f"document.querySelector('#keep-note').textContent.includes({json.dumps(answer)})"
+                )
+                assert js(focused) == "keep-forever"
+                assert text("#github-token-feedback").startswith(line)
+                capture(f"keep-token{number}")
+            press("Escape")
+            assert js(closed)
+            fits("token until restart")
+            capture("token-until-restart")
+            click(keep)
+            stays, refused = "Your keychain stays locked", "Your Mac refused to save it"
+            assert text("#keep-until-restart small") == stays
+            click("#keep-until-restart")
+            assert js(closed) and shown(keep)
+            assert api_module.access.current() == "example" and not entries
+
+            refusal[1:] = []
+            click(keep)
+            click("#keep-forever")
+            wait(closed)
+            wait(
+                "document.querySelector('#github-token-state').textContent === 'Saved'"
+            )
+            assert list(entries.values()) == ["example"]
+            assert text("#toast") == "GitHub token saved"
+            assert js(focused) == "token-row"
+            assert not js("document.querySelector('#github-access').open")
+
+            # What the pop-up says depends on why the keychain did not take it.
+            for reason, first, second in (
+                ("Keychain locked", "Your Mac asks for your keychain password", stays),
+                (
+                    "Keychain error -128",
+                    "Your Mac asks for your keychain password",
+                    stays,
+                ),
+                (
+                    "Keychain error -25293",
+                    "Your Mac locks your keychain, then asks for its password",
+                    refused,
+                ),
+            ):
+                js("window.onGitHubAccess({ state: 'anonymous' })")
+                status = {"state": "session", "reason": reason}
+                js(f"window.onGitHubAccess({json.dumps(status)})")
+                click(keep)
+                assert text("#keep-note") == first, reason
+                assert text("#keep-until-restart small") == second, reason
+                press("Escape")
+            # And what it says after another try, also without a known reason.
+            js("window.onGitHubAccess({ state: 'anonymous' })")
+            js("window.onGitHubAccess({ state: 'session', reason: 'Keychain locked' })")
+            click(keep)
+            for status, said in (
+                ({"reason": "Keychain error -25293"}, "To try again, your Mac locks"),
+                ({"reason": "Keychain locked"}, "Your keychain is still locked"),
+                ({}, "Your Mac did not save it"),
+            ):
+                js(
+                    f"window.onGitHubAccess({json.dumps({'state': 'session', **status})})"
+                )
+                js("window.onKeychainAnswer({})")
+                assert said in text("#keep-note") and "undefined" not in text(
+                    "#keep-note"
+                )
+                assert js("""(() => {
+                    const box = document.querySelector('.update-modal-card').getBoundingClientRect();
+                    return box.top >= 0 && box.bottom <= innerHeight;
+                })()""")
+            press("Escape")
+            # A late answer leaves another token that is being entered alone.
+            js("""(() => {
+                const field = document.querySelector('#github-token');
+                field.value = 'another';
+                field.focus();
+                window.onGitHubAccess({ state: 'saved' });
+                window.onKeychainAnswer({});
+            })()""")
+            QTest.qWait(60)
+            assert js("document.querySelector('#github-token').value") == "another"
+            assert js(focused) == "github-token" and not shown(keep)
+            js("document.querySelector('#github-token').value = ''")
+            wait("!document.querySelector('#github-token-remove').disabled")
+            click("#github-token-remove")
+            click("#modal-confirm")
+            wait(
+                "document.querySelector('#github-token-state').textContent === 'Not set'"
+            )
+            assert not entries and not shown(keep)
+        wait("!document.querySelector('#source-target-trigger').disabled")
         choose("pr", "1111")
         click("#developer-install-btn")
         assert (
@@ -635,6 +815,35 @@ def main():
             )
             assert text("#update-question") == question
             assert shown("#branch-update-btn")
+
+        # Only the newest changes are listed, but all of them are counted.
+        receive(
+            state={"source_type": "branch", "source_name": "main"},
+            main_commit_sha="b" * 40,
+            main_commits=[
+                {"sha": f"{n:07x}", "message": f"Change {n}"} for n in range(40, 0, -1)
+            ],
+        )
+        assert text("#update-question") == "40 changes are ready. Update now?"
+        assert js(
+            "[...document.querySelectorAll('#recent-commits a')].map((a) => a.textContent)"
+        ) == [f"Change {n}" for n in range(40, 25, -1)]
+        assert "only shows the last 15" in text("#recent-limit")
+        assert shown("#recent-limit")
+        assert js("document.querySelector('#recent-changes').lastElementChild.id") == (
+            "recent-limit"
+        ), "it is found at the end of the list"
+        wait(
+            "[...document.fonts].some((font) => font.family.includes('Pokemon GB')"
+            " && font.status === 'loaded')"
+        )
+        fits("a long list of changes")
+        receive(
+            state={"source_type": "branch", "source_name": "main"},
+            main_commit_sha="b" * 40,
+            main_commits=[{"sha": "a" * 7, "message": "One"}] * 15,
+        )
+        assert not shown("#recent-limit"), "nothing is left out"
         click('[data-release-view="experimental"]')
 
         # A checkout of a side branch must never offer to install main as its update.
@@ -651,7 +860,7 @@ def main():
         click('[data-tab="developer"]')
         assert not shown("#branch-update-btn")
         assert not shown('[data-developer-view="current"]')
-        assert text("#git-info") == "feature-x · bbbbbbb"
+        assert text("#git-info") == "feature-x bbbbbbb"
         click("#git-pull-btn")
         assert text("#modal-title") == "Fast-forward branch feature-x?"
         click("#modal-cancel")
@@ -810,6 +1019,101 @@ def main():
             js("getComputedStyle(document.querySelector('.album')).position")
             == "absolute"
         )
+
+        # What an animation remembers of an earlier visit never spoils the next one. The
+        # tape is drawn again, a failure keeps its amount, and two sections that share
+        # an animation don't mix up what they install.
+        def attributes(selector, name):
+            return js(f"""[...document.querySelectorAll({json.dumps(selector)})]
+                .map((part) => part.getAttribute({json.dumps(name)}))""")
+
+        receive(
+            version="2.5.2-E",
+            animations={
+                "developer": "developer-tape",
+                "sprites": "sprites-booth",
+                "experimental": "experimental-trade",
+                "pre-release": "experimental-trade",
+            },
+        )
+        click('[data-tab="developer"]')
+        wait(
+            "Boolean(document.querySelector('.test-tape path.tape')?.getAttribute('d'))"
+        )
+        tape = attributes(".test-tape path.tape", "d")
+        click('[data-tab="releases"]')
+        click('[data-tab="developer"]')
+        wait("Boolean(document.querySelector('.test-tape'))")
+        assert attributes(".test-tape path.tape", "d") == tape
+
+        click('[data-tab="sprites"]')
+        wait("Boolean(window.updateAnimations['sprites-booth'])")
+        js("window.onUpdateOperation({ kind: 'sprites-install', busy: true })")
+        js("window.onSpriteProgress({ percent: 70 })")
+        click('[data-tab="releases"]')
+        js("window.onSpritesFinished({ success: false, message: 'Stopped.' })")
+        js("window.onUpdateOperation({ kind: 'sprites-install', busy: false })")
+        click('[data-tab="sprites"]')
+        wait("document.querySelectorAll('.fitting-bulb.on').length === 7")
+
+        click('[data-tab="releases"]')
+        click('[data-release-view="experimental"]')
+        click("#release-select .custom-select-trigger")
+        click('#release-select [data-value="2.5.1-E"]')
+        wait("Boolean(document.querySelector('.trade img'))")
+        with patch.object(window.update_bridge, "_start_query", return_value=True):
+            click("#latest-release-btn")
+            click("#modal-confirm")
+        for view in ("pre-release", "experimental"):
+            click(f'[data-release-view="{view}"]')
+            wait(f"document.querySelector('.trade')?.dataset.section === '{view}'")
+        js("window.onUpdateFinished({ success: true, message: 'Update complete' })")
+        updater.resume_sounds_after_update()
+        # An older version was installed, so the newest Pokemon was given away.
+        assert attributes(".trade img", "src")[0].endswith("/233.png")
+
+        # A section keeps its animation until Anki restarts: while something installs
+        # and the player looks at Sprites and comes back, and once it is over.
+        def turns():
+            return db.execute(
+                "SELECT SUM(times_used) FROM update_animations"
+            ).fetchone()[0]
+
+        click('[data-tab="releases"]')
+        click('[data-release-view="experimental"]')
+        window.update_bridge.loadData()
+        kept = {}
+
+        def look_around():
+            for tab in ("sprites", "releases") * 3:
+                click(f'[data-tab="{tab}"]')
+                assert _wait_until(lambda: len(styles_on()) == 1), tab
+                assert styles_on() == kept.setdefault(tab, styles_on()), (tab, kept)
+
+        look_around()
+        before_install = turns()
+        # The download goes on for as long as the player looks around.
+        with patch.object(window.update_bridge, "_start_query", return_value=True):
+            click("#latest-release-btn")
+            click("#modal-confirm")
+            assert shown("#update-progress")
+            look_around()
+        # A failure is no turn: whoever saw only that has not seen the animation.
+        js("window.onUpdateFinished({ success: false, message: 'Stopped.' })")
+        updater.resume_sounds_after_update()
+        QTest.qWait(80)
+        assert turns() == before_install, "it has not been seen to the end"
+        with patch.object(window.update_bridge, "_start_query", return_value=True):
+            click("#latest-release-btn")
+            click("#modal-confirm")
+            assert shown("#update-progress")
+            look_around()
+        js("window.onUpdateFinished({ success: true, message: 'Update complete' })")
+        updater.resume_sounds_after_update()
+        assert _wait_until(lambda: turns() == before_install + 1), "it is one turn"
+        window.update_bridge.loadData()  # As after every install
+        look_around()
+        assert turns() == before_install + 1
 
         # With a side branch followed, the right arrow starts at Stable.
         session.services.settings.set(key, "experimental")

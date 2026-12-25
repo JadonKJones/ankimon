@@ -10,7 +10,10 @@ from ..functions.create_gui_functions import (
     sprite_html,
     styled_hud_html,
 )
+from ..functions.hp_values import safe_hp_pair
 from ..functions.pokemon_functions import find_experience_for_level
+from ..localized_text import type_name
+from ..pixel_theme import TYPES
 from ..services import services
 
 
@@ -40,6 +43,7 @@ class Reviewer_Manager:
         self._ownership_cache = {}  # {pokemon_id: bool} — cache HUD ownership DB reads
         self._last_state = None  # skip redundant HUD repaints when nothing changed
         self._hp_sync_key = None  # live HP already reconciled with the saved row
+        self._hp_synced = False  # whether this repaint has saved the live HP
         self._listener_registered = (
             False  # JS keydown listener registered once per view
         )
@@ -72,7 +76,7 @@ class Reviewer_Manager:
             _hook.append(_handler)
         setattr(services, _RECORD_ATTR, _handlers)
 
-    def show_battle_message(self, message, color, position, period, lines=()):
+    def show_battle_message(self, message, color, position, period, lines=None):
         if getattr(mw, "state", None) != "review":
             return False
         active_window = mw.app.activeWindow()
@@ -164,10 +168,10 @@ class Reviewer_Manager:
         fake instead of this class) — is a silent no-op, not a crash. This is the
         single entry point battle_loop / encounter_functions use to repaint.
 
-        NOTE: ``update_life_bar`` persists the live battle HP to the DB before
-        building the HUD, so callers on the ordinary battle path (battle_loop
-        line 615) get the DB sync for free by routing through here.
+        NOTE: this also saves the live battle HP and updates the buttons, so callers
+        on the battle path get both by routing through here.
         """
+        self._hp_synced = False
         try:
             from aqt import mw
 
@@ -177,6 +181,21 @@ class Reviewer_Manager:
             shim = _ReviewerShim()
             shim.web = mw.reviewer.web
             self.update_life_bar(shim, 0, 0)
+        except Exception:
+            pass
+        # update_life_bar does both of these too, but Onigiri's HUD puts its own function
+        # in its place. Damage was then undone by a restart, and Flee and Items stayed
+        # after the wild Pokémon fainted.
+        try:
+            if not self._hp_synced:
+                self._sync_live_hp()
+        except Exception:
+            pass
+        try:
+            if mw.state == "review":
+                from ..reviewer_ui import refresh_battle_buttons
+
+                refresh_battle_buttons()
         except Exception:
             pass
 
@@ -198,28 +217,11 @@ class Reviewer_Manager:
                 pass
         return addon_package or "1908235722"
 
-    @staticmethod
-    def _safe_hp_pair(hp, max_hp):
-        """Return numeric HP values that are safe for HUD rendering."""
-        try:
-            safe_hp = int(hp) if hp is not None else 0
-        except (TypeError, ValueError, OverflowError):
-            safe_hp = 0
-
-        try:
-            safe_max_hp = int(max_hp) if max_hp is not None else 1
-        except (TypeError, ValueError, OverflowError):
-            safe_max_hp = 1
-
-        safe_max_hp = max(1, safe_max_hp)
-        safe_hp = min(max(0, safe_hp), safe_max_hp)
-        return safe_hp, safe_max_hp
-
     def _persist_live_hp(self, individual_id, saved, hp, max_hp):
         """Write the live battle HP back to the DB so the HUD and item checks
         read the current value instead of a stale saved row.
 
-        Called from ``update_life_bar`` after the live HP has been clamped and
+        Called from ``_sync_live_hp`` after the live HP has been clamped and
         assigned back onto ``self.main_pokemon``. Only writes when the stored
         value actually differs, to avoid churn on every repaint. Any DB failure
         is non-fatal: the HUD still renders the live value, and the next turn
@@ -271,24 +273,11 @@ class Reviewer_Manager:
             getattr(main, "max_hp", None),
         )
 
-    def update_life_bar(self, reviewer, card, ease):
-        # GUARD: only repaint on direct calls (refresh_hud / battle_loop pass
-        # card=0, ease=0). The reviewer_did_answer_card hook fires with a real
-        # Card object and a non-zero ease; those are handled by battle_loop's
-        # refresh_hud() call, so short-circuit here to avoid a redundant repaint.
-        if isinstance(ease, int) and ease != 0:
-            return  # Hook from reviewer_did_answer_card
-        if card is not None and not isinstance(card, int):
-            return  # Hook received a Card object
+    def _sync_live_hp(self):
+        """Clamp the live HP and save it, if it or the saved row has changed.
 
-        if self.enemy_pokemon is None or self.main_pokemon is None:
-            self._last_state = None
-            return
-
-        enemy_hp, enemy_max_hp = self._safe_hp_pair(
-            self.enemy_pokemon.hp, self.enemy_pokemon.max_hp
-        )
-
+        Returns it with the maximum, or None if the active Pokémon has no valid HP."""
+        self._hp_synced = True
         individual_id = getattr(self.main_pokemon, "individual_id", None)
         sync_key = self._live_hp_sync_key(individual_id)
         hp_in_sync = sync_key is not None and sync_key == self._hp_sync_key
@@ -334,28 +323,12 @@ class Reviewer_Manager:
         if live_hp is None and saved:
             live_hp = saved.get("current_hp")
         if isinstance(live_hp, bool) or live_hp is None:
-            if services.logger is not None:
-                services.logger.log(
-                    "error",
-                    "Could not read reviewer HP from database: "
-                    "Active Pokémon has invalid current_hp",
-                )
-            reviewer.web.eval("if(window.__ankimonHud) window.__ankimonHud.clear();")
-            self._last_state = None
-            return
+            return None
 
         try:
             main_hp = max(0, min(int(live_hp), main_max))
         except (TypeError, ValueError, OverflowError):
-            if services.logger is not None:
-                services.logger.log(
-                    "error",
-                    "Could not read reviewer HP from database: "
-                    "Active Pokémon has invalid current_hp",
-                )
-            reviewer.web.eval("if(window.__ankimonHud) window.__ankimonHud.clear();")
-            self._last_state = None
-            return
+            return None
 
         self.main_pokemon.max_hp = main_max
         self.main_pokemon.hp = main_hp
@@ -369,6 +342,54 @@ class Reviewer_Manager:
             )
         elif not hp_in_sync:
             self._hp_sync_key = None
+        return main_hp, main_max
+
+    def _wild_types(self):
+        """The types the wild Pokémon has now, as (key, name in the player's language)."""
+        types = getattr(self.enemy_pokemon, "type", None)
+        try:
+            from ..battle_loop import _state
+            from ..poke_engine_hooks import current_wild_types
+
+            types = current_wild_types(_state.new_state, self.enemy_pokemon)
+        except Exception:
+            pass
+        if not isinstance(types, (list, tuple)):
+            return ()
+        keys = [str(name).lower() for name in types]
+        # A broken save can hold something else, and the engine has "typeless".
+        return tuple((key, type_name(key)) for key in keys if key in TYPES)
+
+    def update_life_bar(self, reviewer, card, ease):
+        # GUARD: only repaint on direct calls (refresh_hud / battle_loop pass
+        # card=0, ease=0). The reviewer_did_answer_card hook fires with a real
+        # Card object and a non-zero ease; those are handled by battle_loop's
+        # refresh_hud() call, so short-circuit here to avoid a redundant repaint.
+        if isinstance(ease, int) and ease != 0:
+            return  # Hook from reviewer_did_answer_card
+        if card is not None and not isinstance(card, int):
+            return  # Hook received a Card object
+
+        if self.enemy_pokemon is None or self.main_pokemon is None:
+            self._last_state = None
+            return
+
+        enemy_hp, enemy_max_hp = safe_hp_pair(
+            self.enemy_pokemon.hp, self.enemy_pokemon.max_hp
+        )
+
+        synced = self._sync_live_hp()
+        if synced is None:
+            if services.logger is not None:
+                services.logger.log(
+                    "error",
+                    "Could not read reviewer HP from database: "
+                    "Active Pokémon has invalid current_hp",
+                )
+            reviewer.web.eval("if(window.__ankimonHud) window.__ankimonHud.clear();")
+            self._last_state = None
+            return
+        main_hp, main_max = synced
 
         # The bottom bar is independent of the HUD. Update it after saving HP
         # but before a hidden or cached HUD can skip the repaint.
@@ -383,7 +404,7 @@ class Reviewer_Manager:
             self._last_state = None
             return
 
-        main_hp, main_max_hp = self._safe_hp_pair(main_hp, main_max)
+        main_hp, main_max_hp = safe_hp_pair(main_hp, main_max)
 
         # The Pokeball records a previous catch, including released or evolved
         # Pokemon. Keep exact form IDs and cache the result for this encounter.
@@ -406,8 +427,18 @@ class Reviewer_Manager:
                 let originalParent = null;
                 let hudHost = null;
 
+                // In a text field, 8 is part of the answer. The path also finds
+                // a field inside a shadow root.
+                function isTyping(event) {
+                    const field = event.composedPath()[0];
+                    return field.isContentEditable || Boolean(field.closest?.(
+                        'textarea, select, input:not([type=checkbox])' +
+                        ':not([type=radio]):not([type=button])'
+                    ));
+                }
+
                 document.addEventListener('keydown', function(event) {
-                    if (event.key === '8') {
+                    if (event.key === '8' && !isTyping(event)) {
                         if (!hudHost) {
                             hudHost = document.getElementById('ankimon-hud-host');
                             if (hudHost) {
@@ -460,6 +491,15 @@ class Reviewer_Manager:
                 return tuple(sorted(stages.items()))
             return None
 
+        # A level-100 Pokémon's XP readout is derived from the cap setting, so
+        # toggling it has to invalidate the repaint cache or "All Maxed!" and
+        # the full bar outlive the setting until HP or XP next changes.
+        xp_at_level_cap = (
+            not self.settings.get("misc.remove_level_cap")
+            and self.main_pokemon.level >= 100
+        )
+
+        wild_types = self._wild_types()
         current_state = (
             self.enemy_pokemon.id,
             enemy_hp,
@@ -491,9 +531,13 @@ class Reviewer_Manager:
             # species can otherwise share every other value in this key.
             getattr(self.enemy_pokemon, "gender", None),
             getattr(self.main_pokemon, "gender", None),
+            wild_types,
             self.settings.get("gui.hud_pokemon_lvl"),
             self.settings.get("gui.hud_pokemon_name"),
-            self.settings.get("gui.hud_status_badge"),
+            self.settings.get("gui.hud_enemy_type"),
+            self.settings.get("gui.hud_player_status_badge"),
+            self.settings.get("gui.hud_enemy_status_badge"),
+            self.settings.get("gui.hud_status_style"),
             self.settings.get("gui.hud_owned_indicator"),
             self.settings.get("battle.automatic_battle", 0),
             self.settings.get("gui.hud_enemy_shiny_indicator"),
@@ -505,6 +549,7 @@ class Reviewer_Manager:
             # invalidate the repaint cache or the HUD keeps the old palette
             # until some other piece of state happens to change.
             _anki_night_mode(),
+            xp_at_level_cap,
         )
         if self._last_state == current_state and card is not None:
             return  # No changes, skip update
@@ -520,11 +565,10 @@ class Reviewer_Manager:
             try:
                 abs_path = pkmn.get_sprite_path(side, image_format)
                 norm = str(abs_path).replace("\\", "/")
-                marker = "user_files/sprites/"
-                idx = norm.find(marker)
-                if idx != -1:
-                    rel_path = norm[idx:]
-                    return f"/_addons/{addon_package}/{rel_path}"
+                for marker in ("user_files/sprites/", "addon_sprites/pokemon/"):
+                    idx = norm.find(marker)
+                    if idx != -1:
+                        return f"/_addons/{addon_package}/{norm[idx:]}"
             except Exception:
                 pass
             return ""
@@ -554,6 +598,7 @@ class Reviewer_Manager:
             enemy_sprite,
             wild=True,
             owned=is_pokemon_owned,
+            types=wild_types,
         )
         main = None
         if layout > 0:
@@ -584,6 +629,7 @@ class Reviewer_Manager:
             self.settings,
             int(self.main_pokemon.xp or 0),
             experience_for_next_lvl,
+            xp_at_level_cap,
         )
         hud_html += "</div>"
         hud_css = create_css_for_reviewer(styled, dark)

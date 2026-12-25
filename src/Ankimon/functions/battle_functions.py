@@ -64,11 +64,18 @@ def _engine_ability(battle_info, side, pokemon):
     """``side``'s ability as the engine resolved it this turn, normalized.
 
     Read from the turn's resulting state when there is one (it reflects anything
-    that changed the ability mid-turn), else from the Pokemon itself.
+    that changed the ability mid-turn), else from the Pokemon itself. Empty when
+    the other side's Neutralizing Gas switched it off.
     """
+    from ..poke_engine_hooks.ability_rules.suppression import switched_off
+
     state = battle_info.get("state") if isinstance(battle_info, dict) else None
     active = getattr(getattr(state, side, None), "active", None)
+    other = constants.OPPONENT if side == constants.USER else constants.USER
+    foe = getattr(getattr(state, other, None), "active", None)
     ability = getattr(active, "ability", None)
+    if isinstance(ability, str) and foe is not None and switched_off(active, foe):
+        return ""
     if not isinstance(ability, str):
         ability = getattr(pokemon, "ability", None)
     if not isinstance(ability, str):
@@ -257,14 +264,29 @@ class BattleLine(str):
     ``side`` is the Pokémon it stands with, or None for a line that only the Battle
     Window shows. ``short`` replaces it, if given, where the HUD already names the
     Pokémon, and "" leaves it out there. The ``headline`` is what the Pokémon did, such as its move.
+    ``move`` marks the lines that name a move. Every other line is an effect.
     """
 
-    def __new__(cls, text, side=None, *, short=None, headline=False):
+    def __new__(cls, text, side=None, *, short=None, headline=False, move=False):
         line = super().__new__(cls, text)
         line.side = side
         line.short = short
         line.headline = headline
+        line.move = move
         return line
+
+
+class BattleLog(str):
+    """A turn as one text that keeps its ``BattleLine``s in ``lines``.
+
+    The review screen gets them in the text because Onigiri's HUD replaces
+    ``tooltipWithColour``, and its function takes no other arguments.
+    """
+
+    def __new__(cls, text, lines=()):
+        log = super().__new__(cls, text)
+        log.lines = tuple(lines)
+        return log
 
 
 def _process_battle_effects(
@@ -960,7 +982,7 @@ def battle_lines(
                         pokemon_name=pokemon.display_name,
                         attack_name=name,
                     )
-                    say(text, short=name, headline=True)
+                    say(text, short=name, headline=True, move=True)
 
                 announcement(attack)
                 if side == constants.USER and "me_first_copied" in battle_info:
