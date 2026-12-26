@@ -14,7 +14,8 @@ the bars and the cursor. See [Over a card](#over-a-card).
   ships with the add-on and holds the shared colors and parts.
 - **Examples:** open [`docs/design-system/index.html`](design-system/index.html)
   in a browser to try every part and copy its markup.
-- **In use:** every screen in the web shell. Look at the one that is closest to yours:
+- **In use:** every screen in the web shell, and the Item Wishlist pop-up in
+  `src/Ankimon/dialog_boxes/item_wishlist/`. Look at the one that is closest to yours:
 
 | You need | Look at |
 | --- | --- |
@@ -166,7 +167,9 @@ A corner is cut in steps, and its line follows them without a gap. Never use
 - **Purple means "from a maintainer".** Only the name of a Pokémon from a gift code is
   purple, and its card in the Pokémon PC.
 - **A row gets the gold arrow, a tile gets a blue fill.** Never both. A tile has a gold
-  frame only while the keyboard is on it.
+  frame only while the keyboard is on it. After a click, a browser shows that frame at any
+  key, even Shift. The Pokémon PC has `data-mouse` on its root until the player presses an
+  arrow key or Tab, so the frame waits for them. Its cards keep their own fill in the frame.
 - **A chosen tile has a brighter blue fill** and no tick.
 - **Blue text can be changed or pressed.** Prices, stats, counts and estimates are
   white. The cursor may still stop on them when the dialogue box explains them.
@@ -199,7 +202,8 @@ A corner is cut in steps, and its line follows them without a gap. Never use
 
 ## Opening and closing
 
-- **News that can wait never opens a window.** `px-alert` marks the way to it.
+- **News that can wait never opens a window.** `px-alert` marks the way to it. The
+  exception is [Update Anki](design.md#update-anki).
 - **A step that has to come next covers the page,** such as the restart after a
   restored backup.
 - **One pop-up at a time,** and never over something the player is watching. Put the
@@ -254,7 +258,7 @@ none of these has the right meaning.
 | `--reward` | Something good is waiting |
 | `--danger` | Invalid input or a refused action |
 | `--shiny`, `--shiny-glint` | The name of a shiny Pokémon, only through `px-shiny` |
-| `--gift`, `--gift-glint`, `--gift-gold`, `--gift-glow` | The name of a Pokémon from a maintainer, only through `px-gift`. The gold is the glint of a shiny one. Its card in the Pokémon PC has its own shades, such as `--gift-top` |
+| `--gift`, `--gift-glint`, `--gift-gold`, `--gift-rim`, `--gift-glow` | The name of a Pokémon from a maintainer, only through `px-gift`. The gold is half of the name of a shiny one, and `--gift-rim` its edge. Its card in the Pokémon PC has its own shades, such as `--gift-top` |
 | `--favorite` | A favorite Pokémon: its bookmark, and its card in the Pokémon PC |
 | `--hp`, `--hp-half` | Good, then so-so, in text or a `px-bar`, such as the Easy and Hard shares |
 | `--hp-bar`, `--hp-bar-half` | Health bar, then from half. From a quarter it uses `--danger`. Both themes share them, as in the reviewer |
@@ -306,13 +310,13 @@ the example page to compare them.
 | `px-link` | Link | Add `out` when it opens the browser. The arrow is drawn for you |
 | `px-badge` | A cost such as **Half XP** | Two words at most |
 | `px-shiny` | Name of a shiny Pokémon | Gold foil with a glint, wherever that name is. No star and no ✨. Add the word Shiny for screen readers, as in the example |
-| `px-gift` | Name of a Pokémon from a maintainer, which the player got with a gift code | The foil of `px-shiny` in royal purple, with a glow that comes and goes. Use both classes for a shiny one, and its glint is gold. Add the word Gift for screen readers, after Shiny |
+| `px-gift` | Name of a Pokémon from a maintainer, which the player got with a gift code | The foil of `px-shiny` in royal purple, with a glow that comes and goes. Use both classes for a shiny one. Purple and gold flow through its name then, and both always show, also without animations. For that its box must be as wide as the name, so give it `width: fit-content` where it is a block. Add the word Gift for screen readers, after Shiny |
 | `px-book` | A quoted passage, such as a Pokédex entry | In Alegreya, slanted like a line from a book. Add `upright` to Japanese, Korean and Chinese |
 | `sr-only` | Words for screen readers only | The words Shiny and Gift before a name in foil, or a status that is not on the page |
 | `px-tag` | A state such as **In battle** | Add `on` for the one state that matters most |
 | `px-alert` | Sparkle on something good that is waiting, such as battles to collect | Give it a label. It twinkles by itself. Never use it for an error or a cost |
 | `px-type` | Pokémon type | Set `--type`. The word is white in dark mode and black in light mode, on a deeper or paler shade of the types where that would be hard to read. Write the whole word |
-| `px-meter` | Progress or a stat | Set `--level` to the percentage. Put the number beside it. `framed` is larger, for a value that moves while the player watches. `hp` is health and looks as in the reviewer: no frame, and what is gone is faint. Add `half` from 50% and `low` from 25% |
+| `px-meter` | Progress or a stat | Set `--level` to the percentage. Put the number beside it. `framed` is larger, for a value that moves while the player watches. `hp` is health and looks as in the reviewer: no frame, and what is gone is faint. Add `half` from 50% and `low` from 25%. `reach` has a hollow part up to `--reach` for what the value can become, such as the chance to catch at 1 HP. Set `--fill` to color it |
 | `px-chart` | The six stats of a Pokémon, in their places from the games | Load [`pixel-chart.js`](../src/Ankimon/web/pixel-chart.js) and call `pixelChart`. Draw it again when its place gets another size. The words keep theirs, so it needs 238px by 150px |
 | `px-silhouette` | Picture of a Pokémon that the player hasn't caught | Add `seen` once the player has met it. Then its name shows, too |
 | `px-unknown` | Scrambled word in place of a name that the player hasn't earned | Load [`pixel-dex.js`](../src/Ankimon/web/pixel-dex.js) and add what `pixelUnknown(id)` makes. Screen readers hear "Unknown" |

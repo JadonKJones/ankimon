@@ -6,7 +6,9 @@ Starts on a new trainer's save and drives the real page with real key presses:
 * Enter saves a new name, Escape cancels, and a hostile name stays plain text;
 * the sprite chooser searches, filters through the pixel menu, cancels and saves;
 * both changes are still there after the page is loaded again;
-* a catch, XP, cash and a badge reach the open page, even during a rename;
+* a catch, XP, cash and badges reach the open page, even during a rename;
+* a badge of Ankimon's own shows the picture that ships with the add-on;
+* a secret badge shows up once it is earned, and no count includes it;
 * the name of a shiny Pokémon is in foil, in its tile and in the dialogue box;
 * Export card copies and saves a picture and awards its badge once;
 * the desktop menu opens a gift code: a copied code is filled in and not sent, each box
@@ -39,6 +41,7 @@ os.environ.setdefault(
 from PyQt6.QtCore import QCoreApplication, QEvent, Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtTest import QTest
+from PyQt6.QtWebEngineCore import qWebEngineChromiumVersion
 from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 from PyQt6.QtWidgets import QApplication
 
@@ -48,8 +51,11 @@ from harness.checks.probe_real_webengine import _run_javascript, _wait_until
 from harness.real_env import start_real_session
 
 # Window sizes, and the tabs that replace the single page when it can't fit.
+# At 720, the page has 11px to spare, less than one more line in a badge. On Linux, the
+# older browsers already show tabs there.
+OLDER_BROWSER = int(qWebEngineChromiumVersion().split(".")[0]) < 120  # Before Anki 25.09
 SIZES = {
-    (1180, 720): [],
+    (1180, 760 if OLDER_BROWSER else 720): [],
     (840, 590): ["Overview", "Badges"],
     (420, 640): ["Stats", "Team", "Catches", "Badges"],
 }
@@ -136,10 +142,10 @@ def _check_new_profile(profile):
     profile.wait_for_text("[data-stat=caught]", "0")
     profile.wait_for_text("[data-stat=rate]", "—")
     profile.wait_for_text("[data-part=team-count]", "0/6")
-    profile.wait_for_text("#badge-summary", "0/21 earned")
+    profile.wait_for_text("#badge-summary", "0/19 earned")
     assert (
         profile.js("document.querySelectorAll('[data-part=unearned] .badge').length")
-        == 21
+        == 19
     )
 
 
@@ -239,7 +245,7 @@ def _check_sprite_chooser(profile, settings):
 
 def _check_live_updates(profile, session):
     """Change the save the way gameplay does while the page is open."""
-    from Ankimon.functions.badges_functions import receive_badge
+    from Ankimon.functions.badges_functions import MEW_BADGE, receive_badge
     from Ankimon.singletons import notify_stats_changed
 
     services = session.services
@@ -254,6 +260,7 @@ def _check_live_updates(profile, session):
     services.settings.set("trainer.cash", 4860)
     services.settings.set("trainer.level", 3)
     receive_badge(7, services.achievements)
+    receive_badge(MEW_BADGE, services.achievements)
     services.trainer_card.refresh()
     services.trainer_card.gain_xp("legendary")
     notify_stats_changed()
@@ -266,7 +273,12 @@ def _check_live_updates(profile, session):
     profile.wait_for_text("[data-stat=total]", "120")
     profile.wait_for_text("[data-part=level]", "Lv 3")
     profile.wait_for_text("[data-part=team-count]", "1/6")
-    profile.wait_for_text("#badge-summary", "1/21 earned")
+    # The Mew badge is a secret one.
+    profile.wait_for_text("#badge-summary", "1/19 earned")
+    profile.wait(
+        f"document.querySelector('[data-key=\"badge:{MEW_BADGE}\"] img').naturalWidth === 144",
+        "the picture of the Mew badge is missing",
+    )
     assert profile.js("document.activeElement.value") == "Half-typed", (
         "a live update interrupted the rename"
     )
@@ -282,6 +294,12 @@ def _check_live_updates(profile, session):
     profile.js("document.querySelectorAll('[data-part=recent] .mon')[1].focus()")
     profile.wait_for_text("#help-text", "Shiny Charmander, Lv 9.")
     profile.wait_for_text("#help-text .px-shiny", "Shiny Charmander")
+    for badge, detail in (
+        (7, "You earned this badge."),
+        (MEW_BADGE, "A secret badge. It doesn't count towards the total."),
+    ):
+        profile.js(f"document.querySelector('[data-key=\"badge:{badge}\"]').focus()")
+        profile.wait_for_text("#help-detail", detail)
 
 
 def _check_export(profile, session):
@@ -297,6 +315,14 @@ def _check_export(profile, session):
     detail = "document.getElementById('help-detail').textContent"
 
     assert SHOW_OFF_BADGE not in get_achieved_badges()
+    profile.js(
+        """
+        const draw = window.drawTrainerCard;
+        window.drawTrainerCard = (card, images) => { window.drawnCard = card; return draw(card, images); };
+        """
+    )
+    # A real click also moves the focus, and the new badge redraws the one that has it.
+    profile.js("document.getElementById('export-card').focus()")
     for count in (1, 2):
         clipboard.clear()
         profile.click("#export-card")
@@ -311,10 +337,17 @@ def _check_export(profile, session):
             image.pixel(x, y) for x in range(0, 1920, 8) for y in range(0, 1200, 8)
         }
         assert len(colors) > 12, f"the card is almost empty: {len(colors)} colors"
-        assert ("New badge" in profile.js(detail)) == (count == 1)
+        assert ("New secret badge" in profile.js(detail)) == (count == 1)
         assert get_achieved_badges().count(SHOW_OFF_BADGE) == 1
         profile.js(f"{message[:-12]}.textContent = ''")
-    profile.wait_for_text("#badge-summary", "2/21 earned")
+    profile.wait(
+        f"Boolean(document.querySelector('[data-key=\"badge:{SHOW_OFF_BADGE}\"]'))",
+        "the new badge did not show up",
+    )
+    profile.wait_for_text("#badge-summary", "1/19 earned")
+    # The card shows the pictures of the secret badges, but doesn't count them either.
+    assert profile.js("drawnCard.badgeCount") == "1/19 badges"
+    assert profile.js("drawnCard.badges.length") == 3
 
 
 def _check_gift_code(profile, session):
@@ -387,9 +420,12 @@ def _check_gift_code(profile, session):
     assert profile.js(status) == ""
     profile.press(Qt.Key.Key_Return)
     profile.wait(f"{status} === {json.dumps(PROBLEMS['offline'])}", "not offline")
+    # A show plays, and the first key only ends it. probe_real_gift_shows has all of them.
     with patch.object(gift_bridge, "request_gift", return_value=gift):
         profile.press(Qt.Key.Key_Return)
-        profile.wait(f"{step} === 'open'", "the present did not open")
+        profile.wait("GiftShow.running && GiftShow.state?.phase === 'open'", "no show")
+        profile.press(Qt.Key.Key_Return)
+        profile.wait(f"{step} === 'open' && !GiftShow.running", "the present did not open")
     # Its name is purple, here and in the tile, and only screen readers get the words.
     profile.wait_for_text("#gift-opened h3 .px-shiny.px-gift", "Shiny Gift Pichu")
     profile.wait_for_text("[data-part=recent] .px-shiny.px-gift", "Shiny Gift Pichu")
@@ -415,11 +451,19 @@ def _check_gift_code(profile, session):
         profile.window.close()
         profile.window.show()
         assert profile.js(is_open), "the pop-up did not wait for the server"
+        assert _wait_until(lambda: query.called), "the server was not asked"
         query.assert_called_once()
         refuse = query.call_args.args[2]
         refuse(gift_bridge.GiftProblem("choose"))
     profile.wait(f"{status} === {json.dumps(PROBLEMS['choose'])}", "no answer")
-    assert profile.js(value) == "K7QM2XPD9RTA"
+    assert profile.js(value) == "K7QM2XPD9RTA" and not profile.js("GiftShow.running")
+    # The page to choose on is one press away, and then the next press opens the gift.
+    with patch.object(gift_bridge.QDesktopServices, "openUrl", return_value=True) as browser:
+        profile.press(Qt.Key.Key_Return)
+        profile.wait("document.activeElement.textContent === 'Open'", "did not go on to Open")
+    assert browser.call_args.args[0].toString().endswith("/choose#K7QM2XPD9RTA")
+    profile.press(Qt.Key.Key_Up, "a")
+    profile.wait("document.getElementById('gift-choose').hidden", "still for the old code")
     profile.press(Qt.Key.Key_Escape)
     profile.wait(f"!{is_open}", "Escape did not close the pop-up")
     assert profile.window.isVisible(), "Escape closed the window"
@@ -503,14 +547,29 @@ def _check_arrow_keys(profile, window):
             };
         })()
     """
+    seen = """
+        (() => {
+            const tabs = Array.from(document.querySelectorAll('.px-tab')).filter(e => e.getClientRects().length);
+            return [tabs.length, innerWidth, innerHeight];
+        })()
+    """
+    room = """
+        (() => {
+            const modes = document.body.classList, tabbed = modes.contains('tabbed');
+            modes.remove('tabbed');
+            const boxes = ['.content-scroll', '.pokemon'].map(name => {
+                const box = document.querySelector(name);
+                return `${name} has ${box.clientWidth} x ${box.clientHeight} and needs ${box.scrollWidth} x ${box.scrollHeight}`;
+            });
+            modes.toggle('tabbed', tabbed);
+            return boxes.join(', ');
+        })()
+    """
     for (width, height), tabs in SIZES.items():
         window.resize(width, height)
-        profile.wait(f"innerWidth === {width}", f"the page is not {width} px wide")
-        profile.wait(
-            f"Array.from(document.querySelectorAll('.px-tab'))"
-            f".filter(e => e.getClientRects().length).length === {len(tabs)}",
-            f"tabs did not settle for width {width}",
-        )
+        assert _wait_until(
+            lambda: profile.js(seen) == [len(tabs), width, height], 8
+        ), f"tabs did not settle for {width} x {height}: {profile.js(seen)}, {profile.js(room)}"
         result = profile.js(walk)
         expected = {"tabs": tabs, "covered": [], "missed": [], "wide": False}
         assert result == expected, (width, result)

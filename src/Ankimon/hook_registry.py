@@ -28,6 +28,20 @@ def add_defeat_pokemon_hook(func):
     defeat_pokemon_hooks.append(func)
 
 
+def _run_hooks(hooks):
+    # A hook can change its public bucket while it runs. Iterate a snapshot
+    # so later hooks still run, as they do when one fails.
+    for hook in list(hooks):
+        try:
+            hook()
+        except Exception as exc:
+            logger.log("error", f"The hook {hook!r} failed: {exc}")
+
+
+def run_catch_hooks():
+    _run_hooks(catch_pokemon_hooks)
+
+
 @changes_encounter
 def CatchPokemonHook(collected_pokemon_ids):
     if enemy_pokemon.hp < 1:
@@ -51,13 +65,7 @@ def CatchPokemonHook(collected_pokemon_ids):
             reviewer_obj,
             update_hud=True,
         )
-    # list(): a hook may unregister itself from this very bucket while it
-    # runs (the double-faint resolver does), and removing the element at the
-    # current index makes the iterator skip the NEXT hook. These buckets are
-    # public to other add-ons via mw.add_catch_pokemon_hook, so that
-    # skipped hook could belong to anyone.
-    for hook in list(catch_pokemon_hooks):
-        hook()
+    run_catch_hooks()
 
 
 @changes_encounter
@@ -81,10 +89,4 @@ def DefeatPokemonHook():
             reviewer_obj,
             update_hud=True,
         )
-    # list(): a hook may unregister itself from this very bucket while it
-    # runs (the double-faint resolver does), and removing the element at the
-    # current index makes the iterator skip the NEXT hook. These buckets are
-    # public to other add-ons via mw.add_defeat_pokemon_hook, so that
-    # skipped hook could belong to anyone.
-    for hook in list(defeat_pokemon_hooks):
-        hook()
+    _run_hooks(defeat_pokemon_hooks)

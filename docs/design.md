@@ -120,11 +120,35 @@ sprites](screenshots/profile/no-sprites.png).
   there from the start.
   What comes out has a `gift_id` and the name of the giver, `gift_from`, in its record for
   good (`_carry_locks_and_gift` in `database_manager.py`). Its name is in `px-gift` purple
-  wherever that of a shiny one is gold. It can't be traded, which only `why_not_traded` in
-  `gift_codes.py` decides. The pop-up closes with the window like the sprite chooser, but
-  not while the server answers.
+  wherever that of a shiny one is gold. It can be traded unless the giver said no, which is
+  in the row of `pokemon_history` that says that the gift was opened. Only `why_not_traded`
+  in `gift_codes.py` decides it. A trade code has no place for the mark, so the other player
+  gets a Pokémon like any other. The pop-up closes with the window like the sprite chooser, but
+  not while the server answers. If the player may choose the Pokémon and hasn't yet, the
+  answer brings a **Choose your Pokémon** button for the page in the browser.
+- A show plays over the whole window when a gift opens (`gift_shows`). The first gift always
+  has [the giant](screenshots/profile/gift-giant.png), then come [the
+  courier](screenshots/profile/gift-moose.png), [the paper](screenshots/profile/gift-unwrap.png),
+  [the claw machine](screenshots/profile/gift-claw.png) and [the
+  fireworks](screenshots/profile/gift-fireworks.png), and then it starts over (`SHOWS` in
+  `gift_bridge.py`).
+  - `engine.js` runs a show, and says at its top how one is made. Each is one file that draws
+    pixels on canvases, and only the script of the next one is loaded.
+  - A click or any key skips to the end, and the buttons work as soon as the gift stands there.
+    The end lives on slowly for as long as the pop-up is open, and it winds down: a party
+    that just stops looked like a mistake.
+  - With reduced motion only the last picture shows. A show that fails never keeps the gift.
+  - `python -m harness.checks.probe_real_gift_shows` plays all of them in a real browser.
 - Badge names live in `addon_files/badges.json`. Keep them short, because a badge
   has little room on the page. Leave out the final "!", which the badge pop-up adds.
+- The badges in `SECRET_BADGES` are surprises. The Profile leaves them out until the
+  player earns them, and neither its count nor the one on the trainer card includes them.
+  Pointing at one says so.
+- Badges 1 to 67 are Gym Badges from the downloaded sprites. From 68 on they are
+  Ankimon's own, for things that no Gym Badge fits: a Pokémon's sprite in a round
+  metal frame. Draw them as pixel art on 72×72 cells, save them at 144×144 px in
+  `addon_sprites/badges`, and list them in `OWN_BADGES`. They show at 36 px, so check
+  them at that size on both themes.
 
 `python -m harness.checks.probe_real_profile` checks renaming, the sprite chooser,
 exporting, live updates and the arrow keys in a real browser.
@@ -142,15 +166,20 @@ and tiles.
   main action comes first: **Buy** in the shop, and the item's use in the bag. In a
   narrow window the panel opens under the list.
 - The lists scroll without a bar.
-- The shop has a cure for each lasting condition every day, with a daily limit
-  (`DAILY_LIMITS` in `ankimon_shop.py`). They come first, under **Every day**, and the
+- The shop has Poké Balls and a cure for each lasting condition every day, with a daily
+  limit (`DAILY_LIMITS` in `ankimon_shop.py`). They come first, under **Every day**, and the
   random stock is under **Only today**. A tile says how many are left, or **Sold out**.
   A reroll doesn't refill them.
 - Put a number on the button it belongs to: the price on **Buy**, how many you
   have on **Evolve a Pokémon**, and the holder on **Take back**. Don't list facts
   in fragments beside it.
 - Show what an action leaves before the player takes it. When it can't be done,
-  turn the button off and say what is missing: "You need 2,140¥ more."
+  turn the button off and say what is missing: "You need 2,140¥ more." While a
+  Poké Ball is picked, the panel compares the five best balls that the player owns:
+  the bar is the chance now, and its outline the chance at 1 HP. All of it follows the
+  battle while the window is open. The first time only, a
+  callout with an arrow points at an outline, and any click or key closes it.
+- Say what happened once, in the message at the top. No pop-up repeats it.
 - The categories open under the list that you are in. The other list opens at the
   same category. While a category is open, the arrow on its list leads back to
   everything. A narrow window has one menu for all of it.
@@ -179,7 +208,8 @@ looking at. See the [player guide](update_manager.md) for what each part does.
 - The dialogue box asks one question about the pair and holds the only blue
   button. Progress and the result take its place, so there is one spot to watch.
   A pop-up tells the result only on another tab, so nothing covers the animation.
-  It also explains the row under the cursor on its second line.
+  It also explains the row under the cursor on its second line, but never over progress
+  or a result: after an install it says that Anki has to restart, wherever the mouse is.
 - Browsing a tab changes the right panel and nothing else. Only **Notify me about**
   changes the notification channel.
 - The channel sprites go from safest to riskiest: a green, a yellow and a red gem.
@@ -254,6 +284,34 @@ Compare [light mode](screenshots/update-manager/light.png) and
 [a small window without sprites](screenshots/update-manager/small.png). The picker
 is in [this picture](screenshots/update-manager/picker.png).
 
+## Update Anki
+
+![The window on Anki 25.09.5](screenshots/anki-update/old.png)
+
+A window that opens by itself when Anki starts, and nowhere else. It asks players with an
+Anki older than 26.11 to update. Those who did get a Pokémon, once in each save. It is the
+one exception to [news that can wait](design-system.md#opening-and-closing), because
+Ankimon can't do this update by itself.
+
+- The rules are in `functions/anki_update.py` and need no Qt. The window and its page are
+  in `dialog_boxes/anki_update/`.
+- It opens at most once while Anki runs, never over a card, and one pop-up at a time.
+  **Remind me later** means in a week, on this computer. The second time the button says
+  **Don’t ask again**, and means it. After the download it says **Done**, which also waits
+  a week but is no "later". The reward comes back at each start until it is opened.
+- **Only an update is rewarded.** Whoever had 26.11 already, or is new and starts with it,
+  gets nothing. At each start on an older Anki, Ankimon notes that in Anki's preferences
+  of this computer, which an update keeps.
+- A computer that certainly can't run 26.11 gets no window.
+- **Claim nothing else about the new Anki.** No source calls it the fastest one, so the
+  page recommends it. Anki 25.07 to 25.09 can't update to it from the Tools menu.
+- Each trainer level adds 1% to the chance of a rare Pokémon, up to 50%. The others are
+  common or baby Pokémon. It has the level of the active one, and as in the wild, that
+  level decides which rare ones there are.
+- The road is longer for an older version. The signs on it are versions in between, and
+  the shapes in the grass are only Pokémon that can come out.
+- The page runs on the oldest Anki that Ankimon supports, so it uses no newer CSS.
+
 ## Backup Manager
 
 Each row shows when a backup was made, its lead Pokémon, trainer, cash and
@@ -296,6 +354,8 @@ of commands on its tile, and an empty slot opens the picker.
   system would draw a `title` its own way.
 - Slots and the XP Share holder wait for **Save Team**. The XP Share mode, the
   rotation and the sprite style are saved at once.
+- **Save Team** also sends the team that the page opened with. If another one is saved by
+  now, such as after a Shedinja joined, nothing is stored and the page shows that team.
 
 See the [party](screenshots/team/party.png), the
 [commands](screenshots/team/commands.png), the
@@ -317,8 +377,11 @@ filters and saves, and the page in `ankimon_pc_web/` only asks for what it shows
   The arrows around its number, Page Up, Page Down and the mouse wheel open the next box.
 - A tile has the same size and shows the same with the details open or closed. They open
   with a click and cover the last three columns, so the other tiles stay where they are.
-  For a tile that is covered, the box slides just far enough. In a narrow window they
+  For a tile that is covered, the box glides just far enough. In a narrow window they
   cover the whole box.
+- Covered Pokémon must not look lost. An arrow stands on each side that has some, on the
+  line of the sidebar or the details. A click on it or a swipe to the side shows them,
+  and they stay in sight until the player chooses another Pokémon or box.
 - The name of the Pokémon is the title of the details. It has the size of the box's title
   and is on the same line. Everything under it is smaller.
 - A tile shows one number, the one that the boxes are sorted by. Without its sprite there
@@ -341,6 +404,10 @@ filters and saves, and the page in `ankimon_pc_web/` only asks for what it shows
   If it is both, there are two stripes, the teal one 36px behind the pink. Without
   animations the stripes stand still in the middle, too. Words on the purple are white, or
   nearly black in light mode, and the foil of the name has a purple that can be read on it.
+  Its tip says who gave it and shows the note, so that nobody has to guess what purple means.
+- **Gifts** shows only those. A player who has none sees where they are given away, with a
+  button for the Discord (`GIFT_DISCORD_URL` in `gift_codes.py`). It is gone with the first
+  gift. The marks of **Favorites** and **Gifts** get the color of their cards when they are on.
 - The color of every card gets deeper toward the bottom, in four steps of the sky's pixel
   pattern. One flat pink looked like a part of another program. The steps end where the words
   begin, so that these are not on the pixels. Without sprites the words are in the middle,
@@ -348,6 +415,9 @@ filters and saves, and the page in `ankimon_pc_web/` only asks for what it shows
   `--card` at the top, `--card-deep` at the bottom, `--card-line` and `--card-light`.
 - The sprite is centered by what can be seen of it (`art` in `pc_bridge.py`), and in the
   details it stands on ground in the color of its first type, as on Team.
+- The gold frame of a tile shows up with the first arrow key or Tab, or with Enter in the
+  search of the item list. It goes away with a click, and when the player leaves the page.
+  On a card only the line turns gold, so the gradient, the hearts and the light stay.
 - While the details are open, they follow the arrow keys. A right click has the quick
   commands and works without them.
 - A pop-up belongs to the Pokémon that it opened for, never to the one that is open by
@@ -391,7 +461,7 @@ filters and saves, and the page in `ankimon_pc_web/` only asks for what it shows
   only in the row of `pokemon_history` that says that the gift was opened
   (`get_gift_note`), so it needs nothing from the code that saves a Pokémon.
 - What can't be done to the Pokémon in battle is turned off, and a tip says why. So is
-  **Trade** for a gift.
+  **Trade** for a gift that the giver wants the player to keep.
 
 The rules for locks are in `functions/move_locks.py`. Anything that changes a Pokémon's
 moves goes through `change_moves` there. See also the
@@ -415,6 +485,9 @@ Catch, Defeat and Pause & Save during a replay.
 - Catch and Defeat appear only when a Pokémon has fainted. If the reviews run out
   first, the battle isn't saved and its reviews stay in the queue. Auto-resolve
   after a sync leaves them there too, until the player finishes the replay.
+- Auto-Resolve All keeps the reviews of a battle that they can't finish as well, and
+  the results say how many. A wild Pokémon gets away only after 100 turns without a
+  winner, and only the reviews of that battle are used.
 - After a lost battle nothing is saved until Continue, so the dialogue box says that
   another attacker can still try.
 - The line under a title is a `px-bar` of its data: the grades, catches out
@@ -520,10 +593,11 @@ list, and a dialogue box below. `ankidex.css` holds layout only.
 - The **Catch** tab replaces the Chain Briefing. For a caught Pokémon it says whether
   another one can appear now. It opens first on the Discovery
   Map. Its rules follow `_meets_prerequisites` in `encounter_functions.py`.
-- Pointing at a Pokémon can set off a rare sighting, each with a secret badge. The
-  odds and the animations are in `sightings.js`. They play even while sprites are
-  hidden, and then only the visiting Pokémon shows. Each one has its own idea: Ho-Oh
-  draws a rainbow, Ditto takes the place of the others, Mew makes the tiles float, and
+- Pointing at a Pokémon can set off a rare sighting, each with a secret badge of its
+  own. Mew, Rapidash and Ho-Oh also share the badge for a rare visitor. The odds and
+  the animations are in `sightings.js`. They play even while sprites are hidden, and
+  then only the visiting Pokémon shows. Each one has its own idea: Ho-Oh draws a
+  rainbow, Ditto takes the place of the others, Mew makes the tiles float, and
   Rapidash leads a herd through the page. Every tile ends up where it was.
 - On the map, a link is dashed until the player catches the Pokémon it comes
   from. Then sparks run along it in the color of that Pokémon's type. Sparks that
@@ -573,8 +647,8 @@ the styles.
 - The card decides between light and dark text, not Anki's theme: a note type or
   another add-on can have white cards in dark mode.
 - The name of a shiny Pokémon is in the gold foil of `px-shiny`, and that of a gift in the
-  purple of `px-gift`. The HUD's styles repeat both, and its switch for the shiny name
-  turns off both. A star only stands in for the gold while names are hidden or **Styling**
+  purple of `px-gift`. Both colors flow through that of a shiny gift. The HUD's styles repeat
+  all of it, and its switch for the shiny name turns it off. A star only stands in for the gold while names are hidden or **Styling**
   is off.
 - Clicks go through the HUD to the card.
 - **Styling** off is plain text without a style sheet, apart from the text color in

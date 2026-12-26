@@ -22,6 +22,11 @@ SCREEN_BRIDGE_NAMES = {
     "history": ("mobile", "nav"),
     "backup_manager": ("backup", "nav"),
     "update_manager": ("update", "nav"),
+    # The Item Wishlist pop-up is not a place in the shell: it can only close
+    # itself or ask for the Item Shop.
+    "wishlist_popup": ("popup",),
+    # Neither is the window about updating Anki, which only opens at the start.
+    "anki_update": ("anki",),
 }
 
 

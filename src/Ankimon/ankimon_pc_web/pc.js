@@ -34,7 +34,7 @@
         'Flying', 'Psychic', 'Bug', 'Rock', 'Ghost', 'Dragon', 'Dark', 'Steel', 'Fairy',
     ];
     const TIERS = ['Normal', 'Legendary', 'Mythical', 'Baby', 'Ultra', 'Paradox', 'Fossil', 'Starter', 'Mega', 'Gmax'];
-    const NO_FILTERS = {search: '', type: '', gen: 0, tier: '', favorite: false, shiny: false, holding: false};
+    const NO_FILTERS = {search: '', type: '', gen: 0, tier: '', favorite: false, gift: false, shiny: false, holding: false};
 
     const MARKS = {
         ready: ['ready', 'Ready to evolve.'],
@@ -192,6 +192,7 @@
         if (resized) Object.assign(query, {size: room, box: Math.floor(middle / room)});
         Object.assign(query, changes);
         if (asks) middle = middleOf(query.box, query.size);
+        if (asks || resized) slidByHand = false;
         paintFilters();
         const request = ++asked;
         const page = await call('getBox', JSON.stringify({...state.query, show: showing}));
@@ -220,7 +221,7 @@
         $('search').value = '';
         await filter({...NO_FILTERS});
         // The button is gone now.
-        if (hadFocus) focusOn(button.id ? $('sort') : tiles()[0]);
+        if (hadFocus) focusOn(button.id ? $('sort') : tiles()[0]) || focusOn($('sort')) || focusOn($('open-filters'));
     }
 
     function flip(offset) {
@@ -298,6 +299,8 @@
         numbers.replaceChildren(level, ...(mon.v != null ? [el('span', {}, short && `${short} `, el('b', {text: mon.v}))] : []));
     }
 
+    const giftFrom = (gift) => (gift.from ? `A gift from ${gift.from}.` : 'A gift.');
+
     // Center what the eye sees. Sprites have an empty edge, and `art` says where the
     // Pokémon is in its picture. One that is too large for its tile is made smaller.
     function fitTiles() {
@@ -310,6 +313,7 @@
             const mon = state.page.pokemon[slot];
             tile.dataset.tip = [
                 name.scrollWidth > name.clientWidth && mon?.n,
+                ...(mon?.g ? [giftFrom(mon.g), mon.g.note && `“${mon.g.note}”`] : []),
                 mon?.bff && 'Your best friend: nobody has more friendship.',
             ].filter(Boolean).join('\n');
             const {clientWidth: width, clientHeight: height} = picture;
@@ -358,11 +362,27 @@
         for (const light of grid.getAnimations({subtree: true})) {
             if (light.animationName === 'card-light') light.startTime = 0;
         }
-        $('empty').firstElementChild.textContent = page.total ? 'No Pokémon match.' : 'Your PC is empty. Catch a Pokémon while you review.';
-        $('empty').lastElementChild.classList.toggle('hidden', !page.total);
+        paintEmpty(page);
         // The focus was on a slot that is empty now.
         if (document.activeElement === document.body && grid.dataset.focus) focusOn(tileFor(state.details?.id) || tiles[0]);
         delete grid.dataset.focus;
+    }
+
+    // Why there is nothing in the box. Who looks for gifts and has none learns where they are.
+    function paintEmpty({shown, total, gifts}) {
+        const wantsGift = !shown && state.query.gift && !gifts;
+        const [picture, words, clear] = $('empty').children;
+        $('empty').classList.toggle('no-gifts', wantsGift);
+        picture.onerror = () => { picture.hidden = true; };
+        if (wantsGift) picture.src = '../user_files/sprites/front_default/113.png';  // Chansey
+        words.textContent = wantsGift ? 'No gifts yet, we give them away on Discord for bug reports and events.'
+            : total ? 'No Pokémon match.' : 'Your PC is empty. Catch a Pokémon while you review.';
+        clear.classList.toggle('hidden', !total && !wantsGift);
+    }
+
+    async function joinDiscord() {
+        const {ok, message} = await call('openDiscord');
+        if (!ok && message) toast(message, true);
     }
 
     function paintClock(clock = state.clock) {
@@ -430,6 +450,7 @@
         if (!hasTab(details, state.tab)) state.tab = 'moves';
         paintPanel();
         if (other) $('panel-body').scrollTop = 0;
+        if (other) slidByHand = false;
         showPanel(true);
     }
 
@@ -439,26 +460,89 @@
         $('search').placeholder = isShort ? 'Search' : 'Name or number';
     }
 
-    // The details cover the last columns of the box. It slides just far enough to show the
-    // tile that matters, and back if there is none. It always stops at a whole column.
-    function uncover(tile = null) {
+    // The details cover the last columns of the box, so it can slide. Where the player has
+    // slid it, it stays until they choose another Pokémon or box.
+    let slidByHand = false;
+    let at = 0;         // The first column in sight, for a window that gets wider columns
+    let swiped = null;  // The timer that waits for the end of a swipe
+    let glide = null;
+
+    // `width` is that of a column with its gap. The box has `all`, and `shown` of them are in
+    // sight, from `first` on.
+    function measureColumns() {
+        const list = $('box').parentElement;
+        const [left, next] = [...$('box').children].map((tile) => tile.getBoundingClientRect().left);
+        const width = next - left;
+        const all = Number(getComputedStyle($('box')).getPropertyValue('--columns'));
+        return {width, all, shown: Math.round(list.clientWidth / width), first: list.scrollLeft / width || 0};
+    }
+
+    // It is there at once, and only looks as if it glides: Qt has no smooth scrolling.
+    function slideTo(column, gently = false) {
+        const list = $('box').parentElement;
+        at = column;
+        const before = list.scrollLeft;
+        const left = column * measureColumns().width;
+        if (Math.abs(left - before) < 1) return;  // Or already on its way there
+        glide?.cancel();
+        list.scrollLeft = left;
+        const still = document.body.classList.contains('still') || matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (!gently || still) return;
+        const way = list.scrollLeft - before;
+        glide = $('box').animate([{transform: `translateX(${way}px)`}, {transform: 'none'}], {duration: 220, easing: 'ease-out'});
+    }
+
+    // The player takes over from a glide.
+    function swipe() {
+        glide?.cancel();
+        slidByHand = true;
+    }
+
+    function slideByHand(side) {
+        const {all, shown} = measureColumns();
+        // The last box can have empty columns, which nobody has to see.
+        const end = Math.max(...tiles().map((tile) => tile.dataset.slot % all)) + 1;
+        slideTo(side === 'left' ? 0 : Math.max(0, end - shown), true);
+        slidByHand = true;
+    }
+
+    // An arrow on each side that has Pokémon out of sight
+    function paintSlides() {
+        const {all, shown, first} = measureColumns();
+        const columns = state.details && !isNarrow() ? tiles().map((tile) => tile.dataset.slot % all) : [];
+        const covered = {
+            left: columns.filter((column) => column < Math.round(first)).length,
+            right: columns.filter((column) => column >= Math.round(first) + shown).length,
+        };
+        for (const [side, count] of Object.entries(covered)) {
+            const arrow = $(`slide-${side}`);
+            arrow.classList.toggle('hidden', !count);
+            arrow.dataset.tip = `${count} more in this box`;
+        }
+    }
+
+    // The box slides just far enough to show the tile that matters, and back if there is
+    // none. It always stops at a whole column.
+    function uncover(tile = null, gently = false) {
         const list = $('box').parentElement;
         const active = document.activeElement;
         const wantedTile = tile || tileFor(state.details?.id) || (active.matches('.mon') ? active : null);
-        if (isNarrow() || list.scrollWidth <= list.clientWidth) return;
-        const [left, next] = [...$('box').children].map((other) => other.getBoundingClientRect().left);
-        const place = list.getBoundingClientRect();
-        const columns = list.scrollLeft / (next - left);
-        const box = wantedTile?.getBoundingClientRect();
-        if (box && Math.abs(columns - Math.round(columns)) < 0.02 && box.left >= place.left - 1 && box.right <= place.right + 1) return;
-        list.scrollLeft = 0;
-        wantedTile?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        if (tile) slidByHand = false;
+        if (!isNarrow() && list.scrollWidth > list.clientWidth) {
+            const {all, shown, first} = measureColumns();
+            const column = wantedTile ? wantedTile.dataset.slot % all : 0;
+            const inSight = wantedTile && column >= Math.round(first) && column < Math.round(first) + shown;
+            if (slidByHand || inSight) slideTo(Math.round(first));
+            else slideTo(Math.max(0, column + 1 - shown), gently);
+        }
+        paintSlides();
     }
 
     function showPanel(open) {
         const changed = $('panel').classList.contains('blank') === open;
         $('panel').classList.toggle('blank', !open);
         document.body.classList.toggle('panel-open', open);
+        if (changed) glide?.cancel();
         fitSearch();
         markChosen();
         fitPortrait();
@@ -467,7 +551,9 @@
             fitEntry();
             fitEvolutions();
         }
-        if (changed && open) uncover(tileFor(state.details.id));
+        // The player sees where the others go.
+        if (changed && open) uncover(tileFor(state.details.id), true);
+        paintSlides();
         coverBox();
     }
 
@@ -495,6 +581,7 @@
             el('span', {text: `No. ${mon.number}`}),
         ].filter(Boolean));
         $('pc-name').replaceChildren(...nameNodes(mon.name, mon.shiny, mon.gift), ...(gender ? [el('span', {class: 'gender', role: 'img', 'aria-label': gender}, icon(gender.toLowerCase()))] : []));
+        if (mon.gift) $('pc-name').firstElementChild.dataset.tip = giftFrom(mon.gift);
         $('pc-types').replaceChildren(...mon.types.map(({t, n}) => typeLabel(t, n)));
         $('favorite').setAttribute('aria-pressed', String(mon.favorite));
         $('favorite').dataset.tip = mon.favorite ? 'One of your favorites.' : 'Add it to your favorites.';
@@ -1016,8 +1103,16 @@
     }
 
     // ---------------- Keyboard ----------------
+    // The gold frame of a tile waits for an arrow key or Tab, and goes with the next click.
+    const showGoldFrame = (shown) => document.documentElement.toggleAttribute('data-mouse', !shown);
+
+    function onAnyKey({key, metaKey, ctrlKey, altKey}) {
+        if (!metaKey && !ctrlKey && !altKey && (key === 'Tab' || key.startsWith('Arrow'))) showGoldFrame(true);
+    }
+
     function focusOn(target) {
         if (!target?.getClientRects().length) return false;
+        glide?.cancel();  // Or it is measured on its way.
         target.focus({preventScroll: true});
         target.scrollIntoView({block: 'nearest', inline: 'nearest'});
         return true;
@@ -1060,7 +1155,7 @@
             if (near && (dy || !near.aside)) return near.control;
         }
         const controls = [...scope.querySelectorAll('button:not(:disabled), select, input')].filter((control) => (
-            isVisible(control) && !control.closest('[inert]')
+            isVisible(control) && !control.closest('[inert]') && !control.matches('.slide')
             // One way into the box, the lists and the tabs: the current one.
             && (control.tabIndex >= 0 || !control.matches('.mon, #move-list .px-name, .item'))
             && (from.matches('.px-tab') || !control.matches('.px-tab[aria-current="false"]'))
@@ -1126,6 +1221,7 @@
             onArrow(event);
         } else if (key === 'Enter' && popUp && target.matches('#move-search, #item-search')) {
             event.preventDefault();
+            showGoldFrame(true);  // Or nothing shows which item the next Enter gives.
             focusOn(popUp.querySelector('#move-list .px-name, .item'));
         } else if (!popUp && key === '/' && target !== $('search')) {
             event.preventDefault();
@@ -1200,7 +1296,8 @@
             button.addEventListener('click', () => filter({[button.dataset.filter]: !state.query[button.dataset.filter]}));
         }
         onClick('clear-filters', clearFilters);
-        $('empty').lastElementChild.addEventListener('click', clearFilters);
+        $('empty').querySelector('button').addEventListener('click', clearFilters);
+        onClick('join-discord', joinDiscord);
         onClick('still', toggleStill);
         onClick('open-filters', () => toggleFilters(!document.body.classList.contains('filters-open')));
 
@@ -1212,6 +1309,21 @@
         onClick('clear-search', () => { setSearch(''); $('search').focus(); });
         onClick('previous-box', () => flip(-1));
         onClick('next-box', () => flip(1));
+        for (const side of ['left', 'right']) {
+            onClick(`slide-${side}`, () => slideByHand(side));
+            // The keyboard stays where it is, because the arrow can be gone after the click.
+            $(`slide-${side}`).addEventListener('mousedown', (e) => e.preventDefault());
+        }
+        // A swipe can end between two columns.
+        $('box').parentElement.addEventListener('scroll', () => {
+            paintSlides();
+            clearTimeout(swiped);
+            swiped = setTimeout(() => {
+                swiped = null;
+                slideTo(Math.round(measureColumns().first), true);
+            }, 150);
+        }, {passive: true});
+        $('box').parentElement.addEventListener('touchmove', swipe, {passive: true});
 
         // One turn of the wheel or one swipe is one box. A trackpad goes on after the
         // fingers have left it, always slower. So the next box needs a pause, the other
@@ -1220,6 +1332,7 @@
         let turned = 0;
         $('box').parentElement.addEventListener('wheel', (e) => {
             const list = e.currentTarget;
+            if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) swipe();
             if (list.scrollHeight > list.clientHeight + 2 || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
             const now = performance.now();
             const [size, before] = [Math.abs(e.deltaY), Math.abs(last.delta)];
@@ -1275,7 +1388,10 @@
             fitSearch();
             paintClock();
             if (state.page && roomInBox() !== state.query.size) loadBox();
-            else uncover();
+            else {
+                if (!swiped) slideTo(at);
+                uncover();
+            }
         });
         matchMedia('(max-width: 760px)').addEventListener('change', (e) => {
             if (document.body.classList.contains('filters-open')) toggleFilters(false);
@@ -1362,8 +1478,16 @@
         });
         addEventListener('resize', closeMenu);
         // The shell keeps this page while the player is on another one.
-        document.addEventListener('visibilitychange', () => { if (document.hidden) closeMenu(); });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) return;
+            closeMenu();
+            showGoldFrame(false);
+        });
         document.addEventListener('keydown', onKeyDown);
+        // An open dropdown keeps its arrow keys to itself (pixel-menu.js).
+        showGoldFrame(false);
+        document.addEventListener('keydown', onAnyKey, true);
+        document.addEventListener('mousedown', () => showGoldFrame(false), true);
 
         // The day goes on while the page is open.
         setInterval(async () => {

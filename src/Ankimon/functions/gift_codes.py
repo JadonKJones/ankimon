@@ -44,6 +44,8 @@ from .pokemon_functions import pick_random_gender
 
 # Without a "/" at the end. Empty: gifts are not set up yet, and the menu hides them.
 GIFT_SERVER_URL = "https://ankimon-gifts.ankimon.workers.dev"
+# Where players can get one. The PC shows it to those who have none.
+GIFT_DISCORD_URL = "https://discord.gg/p7hNh2YjUt"
 
 PROBLEMS = {
     "not_set_up": "Gifts aren't ready yet.",
@@ -51,7 +53,7 @@ PROBLEMS = {
     "server": "The gift server has a problem. Try again later.",
     "unknown": "There is no gift with this code. Check it and try again.",
     "used": "This gift has already been opened.",
-    "choose": "Choose your Pokémon first. The link is in your Discord message.",
+    "choose": "Choose your Pokémon first. Then open the gift.",
     "expired": "This code has expired. Ask for a new one.",
     "cancelled": "This gift was taken back.",
     "opened": "You have already opened this gift.",
@@ -185,6 +187,11 @@ def _claim_url():
     return f"{GIFT_SERVER_URL}/claim"
 
 
+def choose_url(code):
+    """The page where the player picks the Pokémon. The part after # stays in the browser."""
+    return f"{GIFT_SERVER_URL}/choose#{code}"
+
+
 def _read_answer(response):
     body = b""
     deadline = time.monotonic() + _MAX_SECONDS
@@ -220,6 +227,8 @@ def _checked_gift(gift):
         "pokemon": {"id": species, "level": level, "shiny": shiny},
         "note": note[:200] if isinstance(note, str) else "",
         "from": giver_name(gift.get("from")),
+        # Only a clear no from the giver
+        "tradable": gift.get("tradable") is not False,
     }
 
 
@@ -240,23 +249,34 @@ def why_not_traded(pokemon):
 
     Only this decides it for the PC and the trade window. Both also refuse the one in battle.
     """
-    if not pokemon.get("gift_id"):
+    gift_id = pokemon.get("gift_id")
+    if not gift_id or services.db.is_gift_tradable(gift_id):
         return ""
     name = giver_name(pokemon.get("gift_from"))
-    return f"This was a gift{f' from {name}' if name else ''}, so it can't be traded."
+    keep = f"{name} gave you this one" if name else "You got this gift"
+    return f"{keep} to keep, so it can't be traded."
 
 
 def build_gift_pokemon(gift):
-    """A new record like that of a caught Pokémon. The rest is rolled as for a wild one."""
+    """The record of a new Pokémon, with the marks of its gift."""
     gift = _checked_gift(gift)
-    species = gift["pokemon"]["id"]
+    species, level, shiny = (gift["pokemon"][key] for key in ("id", "level", "shiny"))
+    pokemon = build_pokemon(species, level, shiny)
+    # An Ankimon from before gifts can lose both. AnkimonDB puts them back at its start.
+    return {**pokemon, "gift_id": gift["id"], "gift_from": gift["from"]}
+
+
+def build_pokemon(species, level, shiny):
+    """A new record like that of a caught Pokémon. The rest is rolled as for a wild one."""
     name = search_pokedex_by_id(species)
     base_stats = search_pokedex(name, "baseStats")
     abilities = search_pokedex(name, "abilities")
     pokemon = PokemonObject(
         individual_id=str(uuid.uuid4()),
         name=name,
-        **gift["pokemon"],
+        id=species,
+        level=level,
+        shiny=shiny,
         type=list(search_pokedex(name, "types")),
         base_stats=base_stats,
         # The hidden ability has the key "H".
@@ -264,14 +284,13 @@ def build_gift_pokemon(gift):
         nature=random.choice(ALL_NATURES),
         gender=pick_random_gender(name),
         iv={stat: random.randint(0, 31) for stat in base_stats},
-        attacks=get_random_moves_for_pokemon(name, gift["pokemon"]["level"]),
+        attacks=get_random_moves_for_pokemon(name, level),
         growth_rate=get_growth_rate(species),
         base_experience=get_base_experience(species),
         tier="Gmax" if species in GMAX else get_tier_by_id(species) or "Normal",
         captured_date=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
-    # An Ankimon from before gifts can lose both. AnkimonDB puts them back at its start.
-    return {**pokemon.to_dict(), "gift_id": gift["id"], "gift_from": gift["from"]}
+    return pokemon.to_dict()
 
 
 def save_gift(gift, *, expected_db_identity=None):
@@ -286,11 +305,19 @@ def save_gift(gift, *, expected_db_identity=None):
     with _saving():
         if expected_db_identity not in (None, db.identity_token()):
             raise GiftProblem("save_changed")
-        if not db.save_gift_pokemon(pokemon, gift["id"], gift["note"]):
+        if not db.save_gift_pokemon(
+            pokemon, gift["id"], gift["note"], gift["tradable"]
+        ):
             raise GiftProblem("opened")
-    maybe_grant_shiny_charm(db)
+    after_opening("gift", pokemon)
+    return pokemon
+
+
+def after_opening(event, pokemon):
+    """What follows once a Pokémon that was given out is saved."""
+    maybe_grant_shiny_charm(services.db)
     events.emit(
-        "gift",
+        event,
         pokemon=pokemon["name"],
         id=pokemon["id"],
         level=pokemon["level"],
@@ -303,7 +330,6 @@ def save_gift(gift, *, expected_db_identity=None):
         notify_stats_changed()
     except Exception:
         pass
-    return pokemon
 
 
 @contextlib.contextmanager

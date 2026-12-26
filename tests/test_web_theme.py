@@ -18,6 +18,7 @@ SHELL_DIRS = (
     "ankimon_pc_web",
     "ankimon_profile_web",
     "ankimon_manager_web",
+    "dialog_boxes",  # Pop-ups that are a page of their own
 )
 PAGES = [p for d in SHELL_DIRS for p in sorted((SRC / d).rglob("*.html"))]
 SHEETS = [p for d in SHELL_DIRS for p in sorted((SRC / d).rglob("*.css"))]
@@ -34,6 +35,8 @@ PIXEL_FILES = (
     "nav-switcher.",
     "profile.",
     "backup_manager.",
+    "wishlist_popup.",
+    "anki_update.",
     "team.",
     "pc.",
     "mobile.",
@@ -169,6 +172,10 @@ def test_fallback_variables_exist():
         (SRC / "ankimon_profile_web" / "gift.css", set()),
         (
             SRC / "ankimon_manager_web" / "backup_manager" / "backup_manager.css",
+            set(),
+        ),
+        (
+            SRC / "dialog_boxes" / "item_wishlist" / "wishlist_popup.css",
             set(),
         ),
         (SRC / "ankimon_profile_web" / "team.css", set()),
@@ -326,16 +333,17 @@ def test_a_gift_is_readable_on_its_card(theme):
     crossed = {_over(colors["--gift-light"], surface) for surface in purple}
     stripes = {colors["--gift-favorite"], colors["--gift-friend"]}
     for surface in {*purple, *crossed, *stripes}:
-        for text in ("ink", "mark", "name", "name-gold", "glint"):
+        for text in ("ink", "mark", "name", "gold", "glint"):
             found = _contrast(colors[f"--gift-{text}"], surface)
             assert found >= 4.5, f"{text} on {surface}: {found:.2f}"
+        # A narrow strip between the purple and the gold
+        assert _contrast(colors["--gift-rim"], surface) >= 3, surface
     # The mark of an evolution is in the upper corner.
     assert _contrast(colors["--gift-mark"], colors["--gift-top"]) >= 3
     # The pulse at its brightest. A glint passes in a moment, so it has to be read then
     # only on the purple.
     for text, surfaces in (
         ("name", {*purple, *crossed, *stripes}),
-        ("name-gold", purple),
         ("glint", purple),
     ):
         for surface in surfaces:
@@ -349,7 +357,7 @@ def test_a_gift_is_readable_on_its_card(theme):
 def test_the_name_of_a_gift_is_readable_on_the_page(theme):
     colors = _variables(PIXEL, ":root") | (PIXEL_LIGHT if theme == "light" else {})
     for surface in ("bg-darker", "bg-dark", "bg-side", "bg-card", "selection"):
-        for name in ("gift", "gift-glint", "gift-gold"):
+        for name in ("gift", "gift-glint", "gift-gold", "gift-rim"):
             assert _contrast(colors[f"--{name}"], colors[f"--{surface}"]) >= 4.5, surface
 
 
@@ -360,7 +368,23 @@ def test_the_name_of_a_gift_is_readable_on_a_chosen_tile(theme):
     assert set(colors) == {"--tile-on", "--gift-on"}
     if theme == "light":
         colors = {name: PIXEL_LIGHT[name] for name in colors}
-    assert _contrast(colors["--gift-on"], colors["--tile-on"]) >= 4.5
+    gold = _variables(PIXEL, ":root") | (PIXEL_LIGHT if theme == "light" else {})
+    for color in (colors["--gift-on"], gold["--gift-gold"]):
+        assert _contrast(color, colors["--tile-on"]) >= 4.5
+
+
+def test_a_name_in_foil_is_as_wide_as_its_text():
+    """The gold of a shiny gift is half of the box. In a wider one, a short name could be
+    all gold, as if it was no gift."""
+    blocks = 0
+    for sheet in SRC.rglob("*.css"):
+        # Without comments, and without the names that a rule leaves out
+        css = re.sub(r"/\*.*?\*/|:not\([^)]*\)", "", sheet.read_text("utf-8"), flags=re.S)
+        for selector, body in re.findall(r"([^{}]*\.px-gift[^{}]*){([^{}]*)}", css):
+            if re.search(r"display: *(block|flex|grid)", body):
+                blocks += 1
+                assert "width: fit-content" in body, (sheet.name, selector.strip())
+    assert blocks >= 2
 
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
@@ -377,7 +401,11 @@ def test_the_name_of_a_gift_is_readable_in_matchups(theme):
             f"{round(int(color[i : i + 2], 16) * share + int(colors['--bg-dark'][i : i + 2], 16) * (1 - share)):02x}"
             for i in (1, 3, 5)
         )
-        for gift in (colors["--gift"], _at_the_peak(colors["--gift"])):
+        for gift in (
+            colors["--gift"],
+            _at_the_peak(colors["--gift"]),
+            colors["--gift-gold"],
+        ):
             assert _contrast(gift, ground) >= 4.5, name
 
 

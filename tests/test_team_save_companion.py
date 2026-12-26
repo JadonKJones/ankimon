@@ -46,6 +46,9 @@ class _FakeDB:
         # was written" rather than a successful change.
         self.set_main_result = set_main_result
 
+    def get_team(self):
+        return []  # What the page opened with, so each save passes [] as loaded_ids.
+
     def save_team(self, team_data):
         self.saved_team = team_data
 
@@ -189,7 +192,7 @@ def test_unchanged_sentinel_leaves_existing_main_pokemon_alone(pd_module):
     pd = _make_pd(pd_module)
 
     result = pd.handle_save_team(
-        ["a", "b"], "", mod.ProfileData._COMPANION_UNCHANGED
+        ["a", "b"], "", mod.ProfileData._COMPANION_UNCHANGED, []
     )
 
     assert result["ok"] is True
@@ -210,7 +213,7 @@ def test_empty_companion_when_touched_promotes_the_first_team_member(pd_module):
     mod, fake_services = pd_module
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team(["a", "b"], "", "")
+    result = pd.handle_save_team(["a", "b"], "", "", [])
 
     assert result["ok"] is True
     assert fake_services.db.set_main_calls == ["a"]
@@ -229,7 +232,7 @@ def test_empty_companion_with_an_empty_team_leaves_main_pokemon_alone(pd_module)
     mod, fake_services = pd_module
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team([], "", "")
+    result = pd.handle_save_team([], "", "", [])
 
     assert result["ok"] is True
     assert fake_services.db.clear_main_calls == 0
@@ -253,7 +256,7 @@ def test_handle_save_team_never_clears_the_main_pokemon(pd_module):
         ([], mod.ProfileData._COMPANION_UNCHANGED),
         ([], "not-on-team"),
     ):
-        assert pd.handle_save_team(team_ids, "", companion)["ok"] is True
+        assert pd.handle_save_team(team_ids, "", companion, [])["ok"] is True
 
     assert fake_services.db.clear_main_calls == 0
 
@@ -264,20 +267,20 @@ def test_the_resulting_companion_is_reported_back_to_team_js(pd_module):
     mod, fake_services = pd_module
     pd = _make_pd(pd_module)
 
-    assert pd.handle_save_team(["a", "b"], "", "b")["companion"] == "b"
-    assert pd.handle_save_team(["a", "b"], "", "")["companion"] == "a"
+    assert pd.handle_save_team(["a", "b"], "", "b", [])["companion"] == "b"
+    assert pd.handle_save_team(["a", "b"], "", "", [])["companion"] == "a"
     # Nothing authoritative: no key at all, so team.js keeps what it has.
     assert "companion" not in pd.handle_save_team(
-        ["a", "b"], "", mod.ProfileData._COMPANION_UNCHANGED
+        ["a", "b"], "", mod.ProfileData._COMPANION_UNCHANGED, []
     )
-    assert "companion" not in pd.handle_save_team(["a", "b"], "", "not-on-team")
+    assert "companion" not in pd.handle_save_team(["a", "b"], "", "not-on-team", [])
 
 
 def test_valid_companion_sets_main_pokemon(pd_module):
     mod, fake_services = pd_module
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team(["a", "b"], "", "a")
+    result = pd.handle_save_team(["a", "b"], "", "a", [])
 
     assert result["ok"] is True
     assert fake_services.db.set_main_calls == ["a"]
@@ -303,7 +306,7 @@ def test_setting_the_companion_repaints_an_open_ankimon_window(pd_module):
     fake_services.main_pokemon = battler
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team(["a", "b"], "", "b")
+    result = pd.handle_save_team(["a", "b"], "", "b", [])
 
     assert result["ok"] is True
     assert fake_services.db.set_main_calls == ["b"]
@@ -324,7 +327,7 @@ def test_a_window_off_the_battle_view_is_updated_but_not_repainted(pd_module):
     fake_services.main_pokemon = battler
     pd = _make_pd(pd_module)
 
-    assert pd.handle_save_team(["a", "b"], "", "b")["ok"] is True
+    assert pd.handle_save_team(["a", "b"], "", "b", [])["ok"] is True
     assert window.main_pokemon is battler
     assert window.force_display_calls == 0
 
@@ -346,7 +349,7 @@ def test_a_vanished_companion_row_is_not_reported_as_a_change(pd_module):
     fake_services.test_window = window
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team(["a", "b"], "", "a")
+    result = pd.handle_save_team(["a", "b"], "", "a", [])
 
     assert result["ok"] is True
     assert fake_services.db.set_main_calls == ["a"]  # it was attempted...
@@ -366,7 +369,7 @@ def test_companion_not_in_saved_team_is_rejected_without_touching_is_main(pd_mod
     mod, fake_services = pd_module
     pd = _make_pd(pd_module)
 
-    result = pd.handle_save_team(["a", "b"], "", "not-on-team")
+    result = pd.handle_save_team(["a", "b"], "", "not-on-team", [])
 
     assert result["ok"] is True
     assert fake_services.db.set_main_calls == []
