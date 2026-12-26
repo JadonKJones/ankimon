@@ -32,6 +32,7 @@ from ..functions.friendship_evolution import (
     get_time_of_day,
     is_evening,
 )
+from ..functions.gift_codes import giver_name, why_not_traded
 from ..functions.item_usage import (
     BAG_ONLY_ITEMS,
     UNIMPLEMENTED_ABILITY_ITEMS,
@@ -129,6 +130,7 @@ class _Entry:
     friendship: int
     favorite: bool
     shiny: bool
+    gift: bool
     held: str
     caught: str
     # Numbers to sort by, worked out when they are first needed.
@@ -420,6 +422,7 @@ class PcData:
             friendship=_int(record.get("friendship")),
             favorite=bool(record.get("is_favorite")),
             shiny=bool(record.get("shiny")),
+            gift=bool(record.get("gift_id")),
             held=str(record.get("held_item") or ""),
             # Trades once saved the date under another name.
             caught=str(record.get("captured_date") or record.get("capture_date") or ""),
@@ -506,6 +509,7 @@ class PcData:
         }
         for key, holds in (
             ("s", entry.shiny),
+            ("g", entry.gift),
             ("fav", entry.favorite),
             ("bff", bff),
         ):
@@ -571,6 +575,14 @@ class PcData:
             "species": species,
             "number": f"{entry.number:03}",
             "shiny": entry.shiny,
+            "gift": {
+                "id": str(record["gift_id"]),
+                "from": giver_name(record.get("gift_from")),
+                "note": services.db.get_gift_note(record["gift_id"]),
+            }
+            if entry.gift
+            else None,
+            "kept": why_not_traded(record),
             "gender": gender if gender in ("M", "F") else "N",
             "types": [{"t": t, "n": type_name(t, t)} for t in entry.types],
             **self._own_sprite(record, entry),
@@ -932,6 +944,8 @@ class PcData:
     def tradable(self, individual_id):
         """The record of a Pokémon that may be traded, and its row for ``traded``."""
         record, _ = self._not_in_battle(individual_id, "trade")
+        if kept := why_not_traded(record):
+            raise Refused(kept)
         row = next(self._rows([individual_id]))[0]
         return record, row
 

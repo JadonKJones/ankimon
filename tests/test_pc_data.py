@@ -222,6 +222,28 @@ def test_the_other_filters(pc):
     assert pc.ids(favorite=True) == pc.ids(shiny=True) == ["charizard"]
 
 
+def test_a_gift_is_marked_and_kept(pc):
+    pc.add("pikachu", gift_id="one", gift_from="Oura")
+    pc.add("eevee", gift_id="two", shiny=True)
+    pc.add("snorlax")
+    marks = {mon["id"]: (mon.get("s"), mon.get("g")) for mon in pc.ask()["pokemon"]}
+    assert marks == {"pikachu": (None, 1), "eevee": (1, 1), "snorlax": (None, None)}
+    for key, gift, why in (
+        (
+            "pikachu",
+            {"id": "one", "from": "Oura", "note": ""},
+            "This was a gift from Oura, so",
+        ),
+        ("eevee", {"id": "two", "from": "", "note": ""}, "This was a gift, so"),
+    ):
+        mon = pc.details(key)
+        assert (mon["gift"], mon["kept"]) == (gift, f"{why} it can't be traded.")
+        with pytest.raises(pc_data.Refused, match=mon["kept"]):
+            pc.tradable(key)
+    assert pc.tradable("snorlax")
+    assert pc.rename("pikachu", "Buzz")["ok"] and pc.release("pikachu")["ok"]
+
+
 def test_marks_on_a_tile(pc):
     pc.add("pikachu", friendship=90)
     pc.add("snorlax", friendship=90, is_favorite=True)
@@ -388,6 +410,8 @@ def test_details(pc, settings, at):
         "species": "Charizard",
         "number": "006",
         "shiny": True,
+        "gift": None,
+        "kept": "",
         "gender": "M",
         "types": [{"t": "Fire", "n": "Fire"}, {"t": "Flying", "n": "Flying"}],
         "level": 38,
